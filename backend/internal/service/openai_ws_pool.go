@@ -1172,7 +1172,8 @@ retryAcquire:
 	allowReuse := !req.ForceNewConn
 	preferredConnID := stringsTrim(req.PreferredConnID)
 	forcePreferredConn := allowReuse && req.ForcePreferredConn
-	preferUnusedSlot := req.PreserveSessionAffinity && preferredConnID == ""
+	// Preserve other live contexts even when falling back from a busy preference.
+	preferUnusedSlot := req.PreserveSessionAffinity
 
 	if allowReuse {
 		if forcePreferredConn {

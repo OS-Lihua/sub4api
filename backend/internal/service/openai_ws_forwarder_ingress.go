@@ -1730,7 +1730,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		forcePreferredConn := isStrictAffinityTurn(currentPayload)
 		if turn == 1 && turnRetry == 0 && firstAffinity != nil && preferredConnID == firstAffinity.conn.id {
-			forcePreferredConn = true
+			// Full history can move to another socket; a delta needs its cached context.
+			forcePreferredConn = strings.TrimSpace(openAIWSPayloadStringFromRaw(currentPayload, "previous_response_id")) != ""
 		}
 		if sessionLease == nil {
 			acquiredLease, acquireErr := acquireTurnLease(turn, preferredConnID, forcePreferredConn, turnRetry > 0)

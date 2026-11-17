@@ -419,8 +419,8 @@ gateway:
     retry_backoff_max_ms: 2000
     # 抖动比例（0-1）
     retry_jitter_ratio: 0.2
-    # 单次请求 WS 重试总预算（毫秒）；建议设置为有限值，避免重试拉高 TTFT 长尾
-    retry_total_budget_ms: 5000
+    # 单次请求 WS 重试总预算（毫秒），包含首次尝试；需覆盖默认 12 秒连接获取等待及后续重试
+    retry_total_budget_ms: 30000
     # payload_schema 日志采样率（0-1）；降低热路径日志放大
     payload_log_sample_rate: 0.2
     # 调度与粘连参数

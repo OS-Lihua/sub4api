@@ -247,9 +247,11 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
 			return s.refreshOpenAIWSAuthHeaders(factoryCtx, account, headers)
 		},
-		PreferredConnID:         preferredConnID,
-		ForceNewConn:            forceNewConn,
-		ForcePreferredConn:      affinity != nil,
+		PreferredConnID: preferredConnID,
+		ForceNewConn:    forceNewConn,
+		// Full history can use another socket when the preferred one is busy.
+		// Explicit continuations still require the socket holding their context.
+		ForcePreferredConn:      affinity != nil && previousResponseID != "",
 		PreserveSessionAffinity: true,
 		ProxyURL: func() string {
 			if account.ProxyID != nil && account.Proxy != nil {
