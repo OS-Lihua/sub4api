@@ -45,6 +45,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	attempt int,
 	lastFailureReason string,
 	agentTaskRecoveryTried *bool,
+	allowOverloadReplay bool,
 ) (*OpenAIForwardResult, error) {
 	if s == nil || account == nil {
 		return nil, wrapOpenAIWSFallback("invalid_state", errors.New("service or account is nil"))
@@ -362,6 +363,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 
 	handshakeTurnState := strings.TrimSpace(lease.HandshakeHeader(openAIWSTurnStateHeader))
+	var previousTurnStateHeader string
 	logOpenAIWSModeDebug(
 		"handshake account_id=%d conn_id=%s has_turn_state=%v turn_state_len=%d",
 		account.ID,
@@ -370,10 +372,13 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		len(handshakeTurnState),
 	)
 	if handshakeTurnState != "" {
-		if stateStore != nil && sessionHash != "" {
-			stateStore.BindSessionTurnState(groupID, sessionHash, handshakeTurnState, s.openAIWSSessionStickyTTL())
-		}
+		defer func() {
+			if handshakeTurnState != "" && stateStore != nil && sessionHash != "" {
+				stateStore.BindSessionTurnState(groupID, sessionHash, handshakeTurnState, s.openAIWSSessionStickyTTL())
+			}
+		}()
 		if c != nil {
+			previousTurnStateHeader = c.Writer.Header().Get(openAIWSTurnStateHeader)
 			c.Header(http.CanonicalHeaderKey(openAIWSTurnStateHeader), handshakeTurnState)
 		}
 	}
@@ -429,6 +434,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	var completedOutput []json.RawMessage
 	completedOutputKnown := false
 	wroteDownstream := false
+	upstreamOutputStarted := false
 	needModelReplace := originalModel != mappedModel
 	var mappedModelBytes []byte
 	if needModelReplace && mappedModel != "" {
@@ -499,13 +505,6 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 
 	var flusher http.Flusher
 	if reqStream {
-		if s.responseHeaderFilter != nil {
-			responseheaders.WriteFilteredHeaders(c.Writer.Header(), http.Header{}, s.responseHeaderFilter)
-		}
-		c.Header("Content-Type", "text/event-stream")
-		c.Header("Cache-Control", "no-cache")
-		c.Header("Connection", "keep-alive")
-		c.Header("X-Accel-Buffering", "no")
 		f, ok := c.Writer.(http.Flusher)
 		if !ok {
 			lease.MarkBroken()
@@ -534,6 +533,15 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	emitStreamMessage := func(message []byte, forceFlush bool) {
 		if clientDisconnected {
 			return
+		}
+		if !wroteDownstream {
+			if s.responseHeaderFilter != nil {
+				responseheaders.WriteFilteredHeaders(c.Writer.Header(), http.Header{}, s.responseHeaderFilter)
+			}
+			c.Header("Content-Type", "text/event-stream")
+			c.Header("Cache-Control", "no-cache")
+			c.Header("Connection", "keep-alive")
+			c.Header("X-Accel-Buffering", "no")
 		}
 		frame := make([]byte, 0, len(message)+8)
 		frame = append(frame, "data: "...)
@@ -747,6 +755,31 @@ readLoop:
 
 		if eventType == "error" || eventType == "response.failed" {
 			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
+			if allowOverloadReplay && !wroteDownstream && !upstreamOutputStarted && !clientDisconnected &&
+				ctx.Err() == nil && GetOpsCyberPolicy(c) == nil && !gjson.GetBytes(message, "response.output.0").Exists() &&
+				isOpenAIUpstreamCapacityShedEvent(message) {
+				headers := lease.HandshakeHeaders()
+				upstreamMsg := extractOpenAISSEErrorMessage(message)
+				s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusServiceUnavailable, headers, message, mappedModel)
+				lease.MarkBroken()
+				if handshakeTurnState != "" {
+					handshakeTurnState = ""
+					c.Header(openAIWSTurnStateHeader, previousTurnStateHeader)
+				}
+				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+					Platform:           account.Platform,
+					AccountID:          account.ID,
+					AccountName:        account.Name,
+					UpstreamStatusCode: http.StatusServiceUnavailable,
+					Kind:               "failover",
+					Message:            upstreamMsg,
+				})
+				return nil, newOpenAIUpstreamFailoverError(http.StatusServiceUnavailable, headers, message, upstreamMsg, false)
+			}
+		} else if !upstreamOutputStarted {
+			// Tool calls and other output can be buffered before the first delta.
+			upstreamOutputStarted = eventType == "response.output_item.added" ||
+				openAIStreamDataStartsClientOutput(string(message), eventType)
 		}
 
 		if eventType == "error" {

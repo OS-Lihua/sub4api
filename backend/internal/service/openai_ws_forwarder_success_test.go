@@ -608,6 +608,81 @@ func TestOpenAIGatewayService_Forward_WSv2_ResponseFailedIsNotSchedulingSuccess(
 	require.True(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.5"))
 }
 
+func TestOpenAIGatewayService_Forward_WSv2_OverloadFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const earlyError = `{"type":"error","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`
+	const failedEvent = `{"type":"response.failed","response":{"id":"resp_failed","error":{"code":"server_is_overloaded"}}}`
+	for _, tt := range []struct {
+		name       string
+		priorEvent string
+		failure    string
+		body       string
+		failover   bool
+	}{
+		{"error after metadata", `{"type":"response.created","response":{"id":"resp_old"}}`, earlyError, `{"model":"gpt-5.5","stream":true,"input":"hello"}`, true},
+		{"terminal failure", "", failedEvent, `{"model":"gpt-5.5","stream":true,"input":"hello"}`, true},
+		{"nonstreaming error", "", earlyError, `{"model":"gpt-5.5","stream":false,"input":"hello"}`, true},
+		{"after text output", `{"type":"response.output_text.delta","delta":"partial"}`, earlyError, `{"model":"gpt-5.5","stream":true,"input":"hello"}`, false},
+		{"after buffered tool call", `{"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"write_file"}}`, earlyError, `{"model":"gpt-5.5","stream":true,"input":"hello"}`, false},
+		{"explicit continuation", "", earlyError, `{"model":"gpt-5.5","stream":true,"input":"hello","previous_response_id":"resp_previous"}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
+
+			cfg := newOpenAIWSV2TestConfig()
+			cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
+			conn := &openAIWSCaptureConn{}
+			if tt.priorEvent != "" {
+				conn.events = append(conn.events, []byte(tt.priorEvent))
+			}
+			conn.events = append(conn.events, []byte(tt.failure))
+			pool := newOpenAIWSConnPool(cfg)
+			t.Cleanup(pool.Close)
+			dialer := &openAIWSCaptureDialer{conn: conn, handshake: make(http.Header)}
+			dialer.handshake.Set(openAIWSTurnStateHeader, "discarded-attempt-turn-state")
+			pool.setClientDialerForTest(dialer)
+			svc := &OpenAIGatewayService{
+				cfg:              cfg,
+				rateLimitService: NewRateLimitService(transientCooldownAccountRepo{}, nil, cfg, nil, nil),
+				openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+				toolCorrector:    NewCodexToolCorrector(),
+				openaiWSPool:     pool,
+			}
+			account := &Account{
+				ID:          1302,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Status:      StatusActive,
+				Schedulable: true,
+				Concurrency: 1,
+				Credentials: map[string]any{"api_key": "sk-test"},
+				Extra:       map[string]any{"responses_websockets_v2_enabled": true},
+			}
+
+			result, err := svc.Forward(c.Request.Context(), c, account, []byte(tt.body))
+			require.Nil(t, result)
+			var failover *UpstreamFailoverError
+			if tt.failover {
+				require.ErrorAs(t, err, &failover)
+				require.Equal(t, http.StatusServiceUnavailable, failover.StatusCode)
+				require.True(t, failover.IsOpenAICapacityShed())
+				require.True(t, failover.ShouldRetryNextAccount())
+				require.False(t, c.Writer.Written())
+				require.Empty(t, rec.Body.String())
+				require.Empty(t, c.Writer.Header().Get("Content-Type"))
+				require.Empty(t, c.Writer.Header().Get(openAIWSTurnStateHeader))
+			} else {
+				require.Error(t, err)
+				require.False(t, errors.As(err, &failover))
+				require.Contains(t, rec.Body.String(), "server_is_overloaded")
+			}
+		})
+	}
+}
+
 func TestOpenAIWSPayloadString_OnlyAcceptsStringValues(t *testing.T) {
 	payload := map[string]any{
 		"type":                 nil,

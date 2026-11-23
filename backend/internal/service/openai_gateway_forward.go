@@ -860,6 +860,8 @@ func (s *OpenAIGatewayService) forwardWithoutHostedWebSearch(ctx context.Context
 			return nil, err
 		}
 		_, hasPreviousResponseID := wsReqBody["previous_response_id"]
+		allowOverloadReplay := openAIWSPayloadString(wsReqBody, "previous_response_id") == "" &&
+			openAIWSPayloadStringFromRaw(wsClientIdentityBody, "previous_response_id") == ""
 		logOpenAIWSModeDebug(
 			"forward_start account_id=%d account_type=%s model=%s stream=%v has_previous_response_id=%v",
 			account.ID,
@@ -972,6 +974,7 @@ func (s *OpenAIGatewayService) forwardWithoutHostedWebSearch(ctx context.Context
 				attempt,
 				wsLastFailureReason,
 				&agentTaskRecoveryTried,
+				allowOverloadReplay,
 			)
 			if wsErr == nil {
 				break
@@ -1083,6 +1086,10 @@ func (s *OpenAIGatewayService) forwardWithoutHostedWebSearch(ctx context.Context
 				wsResult.BillingModel = imageBillingModel
 			}
 			return wsResult, nil
+		}
+		var failoverErr *UpstreamFailoverError
+		if errors.As(wsErr, &failoverErr) {
+			return nil, failoverErr
 		}
 		s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)
 		return nil, wsErr
