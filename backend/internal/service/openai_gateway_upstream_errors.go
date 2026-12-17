@@ -193,6 +193,54 @@ func isOpenAIRequestScopedCapacityShed(upstreamMsg string, upstreamBody []byte) 
 		(!gjson.ValidBytes(upstreamBody) && isOpenAICapacityShedMessage(string(upstreamBody)))
 }
 
+// Only explicit provider overload codes participate in OAuth model cooldown.
+// A generic 503 can also come from an intermediary or transport failure.
+func isOpenAICodexOverloadEvent(account *Account, payload []byte) bool {
+	return isOpenAIOAuthAccount(account) && !account.IsShadow() && hasOpenAIOverloadCode(payload)
+}
+
+// Codex also uses turn_rate_limit_exceeded for ordinary per-turn limits.
+// Require the capacity message on the same error object. An actual HTTP 429
+// can carry quota headers, but a WS handshake or HTTP 200 stream cannot.
+func isOpenAICodexTurnCapacity(account *Account, status int, headers http.Header, body []byte) bool {
+	if status != http.StatusTooManyRequests || !isOpenAIOAuthAccount(account) || account.IsShadow() ||
+		!gjson.ValidBytes(body) {
+		return false
+	}
+	errObj := gjson.GetBytes(body, "error")
+	if nested := gjson.GetBytes(body, "response.error"); nested.Exists() {
+		if errObj.Exists() {
+			return false
+		}
+		errObj = nested
+	}
+	if !strings.EqualFold(strings.TrimSpace(errObj.Get("code").String()), "turn_rate_limit_exceeded") ||
+		errObj.Get("resets_at").Exists() || errObj.Get("resets_in_seconds").Exists() {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(errObj.Get("type").String())) {
+	case "", "rate_limit_error", "rate_limit_err", "rate_limit_exceeded":
+	default:
+		return false
+	}
+	message := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(errObj.Get("message").String())), ".")
+	switch message {
+	case "codex is at capacity", "codex is at capacity, please try again later", "codex is at capacity. please try again later":
+	default:
+		return false
+	}
+	for _, path := range openAIStreamErrorStatusPaths {
+		if code := gjson.GetBytes(body, path).Int(); code >= 400 && code != http.StatusTooManyRequests {
+			return false
+		}
+	}
+	if len(headers) > 0 {
+		disposition, _ := classifyOpenAIOAuth429(headers, body)
+		return disposition == openAIOAuth429Transient
+	}
+	return true
+}
+
 func isOpenAIContextWindowError(upstreamMsg string, upstreamBody []byte) bool {
 	match := func(text string) bool {
 		lower := strings.ToLower(strings.TrimSpace(text))
@@ -385,6 +433,25 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 	shouldDisable bool,
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
+	// Decide before opening the ordinary two-minute OAuth 429 retry window.
+	// The original 429 is for diagnostics, 503 is the exhausted client response.
+	if isOpenAICodexTurnCapacity(account, statusCode, classificationHeaders, responseBody) {
+		action := NextAccountRetry
+		if gjson.GetBytes(responseBody, "response.output.0").Exists() {
+			action = NextAccountStop
+		}
+		return &UpstreamFailoverError{
+			StatusCode:             statusCode,
+			ResponseHeaders:        responseHeaders.Clone(),
+			ResponseBody:           responseBody,
+			RequestScopedTransient: true,
+			Scope:                  GatewayFailureScopeRequest,
+			Reason:                 openAICodexTurnCapacityReason,
+			NextAccountAction:      action,
+			ClientStatusCode:       http.StatusServiceUnavailable,
+			ClientMessage:          "Codex is at capacity, please try again later",
+		}
+	}
 	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, statusCode, shouldDisable, classificationHeaders, responseBody)
 	failoverErr := newOpenAIUpstreamFailoverError(
 		statusCode,
@@ -401,6 +468,7 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 }
 
 const (
+	openAICodexTurnCapacityReason                = GatewayFailureReason("openai_codex_turn_capacity")
 	openAIUpstreamAccessUnavailableClientMessage = "Upstream access is temporarily unavailable, please retry later"
 	// OpenAIUpstreamAccessStateReason marks a provider credential whose
 	// account, workspace, or organization is unavailable.
@@ -471,7 +539,13 @@ func (e *UpstreamFailoverError) IsOpenAIRequestBodyTooLarge() bool {
 // IsOpenAICapacityShed reports whether typed client fields were derived from a
 // recognized provider overload rather than supplied by an unrelated failure.
 func (e *UpstreamFailoverError) IsOpenAICapacityShed() bool {
-	return e != nil && e.RequestScopedTransient && isOpenAIRequestScopedCapacityShed("", e.ResponseBody)
+	return e != nil && e.RequestScopedTransient && (e.IsOpenAICodexTurnCapacity() || isOpenAIRequestScopedCapacityShed("", e.ResponseBody))
+}
+
+// IsOpenAICodexTurnCapacity limits this particular overload to one alternate
+// account. Other overloads retain their existing same-account retry policy.
+func (e *UpstreamFailoverError) IsOpenAICodexTurnCapacity() bool {
+	return e != nil && e.Reason == openAICodexTurnCapacityReason
 }
 
 func marshalOpenAIUpstreamJSON(v any) ([]byte, error) {

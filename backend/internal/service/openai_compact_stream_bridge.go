@@ -127,6 +127,7 @@ func writeOpenAIResponsesErrorJSON(c *gin.Context, statusCode int, envelope gin.
 		return
 	}
 	c.JSON(statusCode, envelope)
+	MarkResponseCommitted(c)
 }
 
 func writeOpenAIResponsesErrorAfterKeepalive(c *gin.Context, statusCode int, body []byte) bool {

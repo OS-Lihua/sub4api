@@ -2178,23 +2178,51 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	previousResponseCanMove bool,
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-	selection, decision, err := s.selectAccountWithSchedulerOnce(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
-	if err == nil || openAIProxyStreamQuarantineBypassed(ctx) {
-		return selection, decision, err
+	for {
+		selection, decision, err := s.selectAccountWithSchedulerOnce(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+		if err != nil {
+			if !openAIProxyStreamQuarantineBypassed(ctx) && NormalizeOpenAICompatiblePlatform(platform) == PlatformOpenAI &&
+				(errors.Is(err, ErrNoAvailableAccounts) || errors.Is(err, ErrNoAvailableCompactAccounts)) {
+				if blocked := s.getOpenAIProxyStreamCircuit().activeBlockCount(time.Now()); blocked > 0 {
+					s.logOpenAIProxyStreamQuarantineFailOpen(requestedModel, blocked)
+					ctx = withOpenAIProxyStreamQuarantineBypass(ctx)
+					continue
+				}
+			}
+			return selection, decision, err
+		}
+		if selection == nil || !isOpenAIOAuthAccount(selection.Account) {
+			return selection, decision, nil
+		}
+		account := selection.Account
+		model := s.openAISchedulingOutboundModel(ctx, account, requestedModel, requireCompact)
+		state := s.getOpenAIAccountModelTransientState()
+		probe, allowed := state.tryCapacityProbe(account.ID, model, time.Now())
+		if !allowed {
+			// Another request won the probe between candidate check and slot
+			// acquisition. Release our slot and select a different candidate.
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			if _, excluded := excludedIDs[account.ID]; excluded {
+				return nil, decision, ErrNoAvailableAccounts
+			}
+			excludedIDs = cloneExcludedAccountIDs(excludedIDs)
+			if excludedIDs == nil {
+				excludedIDs = make(map[int64]struct{})
+			}
+			excludedIDs[account.ID] = struct{}{}
+			continue
+		}
+		if probe != nil {
+			local := *account
+			local.openAICapacityProbe = probe
+			selection.Account = &local
+			accountID := account.ID
+			context.AfterFunc(ctx, func() { state.recordResult(accountID, model, probe, false) })
+		}
+		return selection, decision, nil
 	}
-	if !errors.Is(err, ErrNoAvailableAccounts) && !errors.Is(err, ErrNoAvailableCompactAccounts) {
-		return selection, decision, err
-	}
-	// The circuit only ever quarantines PlatformOpenAI accounts.
-	if NormalizeOpenAICompatiblePlatform(platform) != PlatformOpenAI {
-		return selection, decision, err
-	}
-	blocked := s.getOpenAIProxyStreamCircuit().activeBlockCount(time.Now())
-	if blocked == 0 {
-		return selection, decision, err
-	}
-	s.logOpenAIProxyStreamQuarantineFailOpen(requestedModel, blocked)
-	return s.selectAccountWithSchedulerOnce(withOpenAIProxyStreamQuarantineBypass(ctx), groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
 }
 
 type openAIGroupPrivacyRequirementContextKey struct{}
@@ -2566,6 +2594,10 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 	}
 	if success {
 		s.openaiOAuth429RetryStartedAt.Delete(accountID)
+	}
+	if probe := account.openAICapacityProbe; probe != nil {
+		s.getOpenAIAccountModelTransientState().recordResult(accountID, model, probe, success)
+	} else if success {
 		s.clearOpenAIAccountModelTransientState(accountID, normalizeOpenAIAccountModelTransientModel(model))
 	}
 	scheduler := s.getOpenAIAccountScheduler(context.Background())

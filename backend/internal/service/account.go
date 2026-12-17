@@ -68,6 +68,9 @@ type Account struct {
 	GroupIDs      []int64
 	Groups        []*Group
 
+	// Set only on a request-local copy of a half-open Codex candidate.
+	openAICapacityProbe *openAICodexCapacityProbe
+
 	// model_mapping 热路径缓存（非持久化字段）
 	modelMappingCache               map[string]string
 	modelMappingCacheReady          bool

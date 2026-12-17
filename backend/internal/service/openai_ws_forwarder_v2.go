@@ -755,17 +755,22 @@ readLoop:
 
 		if eventType == "error" || eventType == "response.failed" {
 			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
+			// The successful handshake can carry a stale quota snapshot.
+			turnCapacity := isOpenAICodexTurnCapacity(account, http.StatusTooManyRequests, nil, message)
 			if allowOverloadReplay && !wroteDownstream && !upstreamOutputStarted && !clientDisconnected &&
 				ctx.Err() == nil && GetOpsCyberPolicy(c) == nil && !gjson.GetBytes(message, "response.output.0").Exists() &&
-				isOpenAIUpstreamCapacityShedEvent(message) {
+				(turnCapacity || isOpenAIUpstreamCapacityShedEvent(message)) {
 				headers := lease.HandshakeHeaders()
 				upstreamMsg := extractOpenAISSEErrorMessage(message)
-				s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusServiceUnavailable, headers, message, mappedModel)
 				lease.MarkBroken()
 				if handshakeTurnState != "" {
 					handshakeTurnState = ""
 					c.Header(openAIWSTurnStateHeader, previousTurnStateHeader)
 				}
+				if turnCapacity {
+					return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, headers.Get("X-Request-ID"), message, upstreamMsg, mappedModel, headers)
+				}
+				s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusServiceUnavailable, headers, message, mappedModel)
 				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 					Platform:           account.Platform,
 					AccountID:          account.ID,
@@ -844,9 +849,12 @@ readLoop:
 			if reqStream && !clientDisconnected {
 				flushBufferedStreamEvents("error_event")
 				emitStreamMessage(message, true)
+				if !clientDisconnected {
+					MarkResponseCommitted(c)
+				}
 			}
 			if !reqStream {
-				c.JSON(statusCode, gin.H{
+				writeOpenAIResponsesErrorJSON(c, statusCode, gin.H{
 					"error": gin.H{
 						"type":    "upstream_error",
 						"message": errMsg,

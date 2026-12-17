@@ -1342,21 +1342,30 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if eventType == "response.created" {
 					failureAccountSideEffectsApplied = false
 				}
-				if (eventType == "error" || eventType == "response.failed") && markOpenAIWSV2PassthroughCyberPolicy(c, payload) {
+				if eventType != "error" && eventType != "response.failed" {
 					return nil
+				}
+				if markOpenAIWSV2PassthroughCyberPolicy(c, payload) {
+					return nil
+				}
+				// The client reader can change the session model concurrently.
+				// Attribute the error to the atomic snapshot for this turn.
+				_, turnModel := usageMeta.turnModels(initialRequestModel)
+				firstTurnCapacity := !wroteDownstream && completedTurns.Load() == 0 &&
+					isOpenAICodexTurnCapacity(account, http.StatusTooManyRequests, nil, payload)
+				if firstTurnCapacity && requestPreviousResponseID == "" && ctx.Err() == nil &&
+					!gjson.GetBytes(payload, "response.output.0").Exists() {
+					return s.newOpenAIStreamFailoverErrorWithModel(c, account, true, handshakeHeaders.Get("X-Request-ID"), payload, extractOpenAISSEErrorMessage(payload), turnModel, handshakeHeaders)
 				}
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(payload)
-				isPreOutputRateLimit := eventType == "error" && !wroteDownstream && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw)
-				if (eventType == "error" || eventType == "response.failed") && !failureAccountSideEffectsApplied && !isPreOutputRateLimit {
-					failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, capturedSessionModel, handshakeHeaders, payload)
-				}
-				if eventType != "error" {
+				isPreOutputRateLimit := eventType == "error" && !wroteDownstream && !firstTurnCapacity && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw)
+				if !isPreOutputRateLimit {
+					if !failureAccountSideEffectsApplied {
+						failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, turnModel, handshakeHeaders, payload)
+					}
 					return nil
 				}
-				if wroteDownstream || !isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
-					return nil
-				}
-				s.persistOpenAIWSRateLimitSignal(ctx, account, handshakeHeaders, payload, errCodeRaw, errTypeRaw, errMsgRaw, capturedSessionModel)
+				s.persistOpenAIWSRateLimitSignal(ctx, account, handshakeHeaders, payload, errCodeRaw, errTypeRaw, errMsgRaw, turnModel)
 				logOpenAIWSV2Passthrough(
 					"relay_rate_limit_failover account_id=%d err_code=%s err_type=%s err_message=%s",
 					account.ID,

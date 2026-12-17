@@ -161,6 +161,18 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		s.rateLimitService.HandleOpenAICodexSparkRateLimit(stateCtx, account, canonicalModel[0], statusCode, headers, responseBody) {
 		return false
 	}
+	if isOpenAICodexTurnCapacity(account, statusCode, headers, responseBody) ||
+		(statusCode == http.StatusServiceUnavailable && isOpenAICodexOverloadEvent(account, responseBody)) {
+		// Do not arm the account-wide 429 retry window or persist a quota
+		// reset. A missing model must never broaden the block to the account.
+		model := firstNonEmpty(canonicalModel...)
+		decision := s.getOpenAIAccountModelTransientState().recordCapacityFailure(account, model, time.Now())
+		if decision.FailureStreak > 0 {
+			slog.Warn("openai_codex_turn_capacity", "account_id", account.ID, "model", model, "upstream_status", statusCode,
+				"failure_streak", decision.FailureStreak, "cooldown_ms", decision.Cooldown.Milliseconds())
+		}
+		return false
+	}
 	if statusCode == http.StatusTooManyRequests {
 		s.markOpenAIOAuth429RateLimited(stateCtx, account, headers, responseBody)
 	}
@@ -555,16 +567,20 @@ func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Acc
 	return s.isOpenAIAccountRequestRuntimeBlockedContext(context.Background(), account, requestedModel, requireCompact)
 }
 
+func (s *OpenAIGatewayService) openAISchedulingOutboundModel(ctx context.Context, account *Account, requestedModel string, requireCompact bool) string {
+	// Capability rechecks may temporarily pass requireCompact=false. Ticket checks
+	// must still follow the actual forwarded model, including channel mappings.
+	if forward, ok := openAIForwardModelFromContext(ctx); ok {
+		return s.openAICodexTicketOutboundModel(account, forward.model, forward.useCompactModelMapping)
+	}
+	return s.openAICodexTicketOutboundModel(account, requestedModel, requireCompact)
+}
+
 func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlockedContext(ctx context.Context, account *Account, requestedModel string, requireCompact bool) bool {
 	if s == nil {
 		return false
 	}
-	outboundModel := s.openAICodexTicketOutboundModel(account, requestedModel, requireCompact)
-	// Capability rechecks may temporarily pass requireCompact=false. Ticket checks
-	// must still follow the actual forwarded model, including channel mappings.
-	if forward, ok := openAIForwardModelFromContext(ctx); ok {
-		outboundModel = s.openAICodexTicketOutboundModel(account, forward.model, forward.useCompactModelMapping)
-	}
+	outboundModel := s.openAISchedulingOutboundModel(ctx, account, requestedModel, requireCompact)
 	if s.openAICodexTicketBlocksAccount(account, outboundModel) {
 		return true
 	}
@@ -574,6 +590,9 @@ func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlockedContext(ctx c
 			return true
 		}
 		s.clearOpenAIAccountRuntimeBlockIfUnchanged(account.ID, snapshot)
+	}
+	if isOpenAIOAuthAccount(account) {
+		return s.getOpenAIAccountModelTransientState().isBlocked(account.ID, outboundModel, time.Now())
 	}
 	return s.isOpenAIAccountModelRuntimeBlocked(account, requestedModel)
 }

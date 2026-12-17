@@ -1350,12 +1350,16 @@ func openAIStreamFailedEventErrorCode(payload []byte) string {
 	return code
 }
 
+func hasOpenAIOverloadCode(payload []byte) bool {
+	code := openAIStreamFailedEventErrorCode(payload)
+	return code == "server_is_overloaded" || code == "slow_down"
+}
+
 // isOpenAIUpstreamCapacityShedEvent 判断流内 failed 事件是否为上游容量降载信号。
 // 上游在容量紧张时会把请求丢进降载路径：HTTP 200 之后立刻推 event: error
 // （code=server_is_overloaded / slow_down）并以 response.failed 收尾。
 func isOpenAIUpstreamCapacityShedEvent(payload []byte) bool {
-	switch openAIStreamFailedEventErrorCode(payload) {
-	case "server_is_overloaded", "slow_down":
+	if hasOpenAIOverloadCode(payload) {
 		return true
 	}
 	for _, path := range []string{"response.error.message", "error.message", "message"} {
@@ -1689,7 +1693,10 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 			return statusCode, false
 		}
 		fallthrough
-	case http.StatusUnauthorized, http.StatusTooManyRequests, 529:
+	case http.StatusUnauthorized, http.StatusTooManyRequests, 529, http.StatusServiceUnavailable:
+		if statusCode == http.StatusServiceUnavailable && !isOpenAICodexOverloadEvent(account, payload) {
+			return statusCode, false
+		}
 		ctx := context.Background()
 		if c != nil && c.Request != nil {
 			ctx = c.Request.Context()
@@ -1855,8 +1862,8 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 // classifier that fails over only on positively transient markers, while
 // `response.failed` uses the fuller one.
 //
-// Replay is safe here because the body was fully buffered by
-// ReadUpstreamResponseBody and this runs before any semantic byte is written.
+// This runs before any semantic byte is written. For Codex turn capacity
+// also check the buffered stream for prior upstream output or tool calls.
 // Whether a failover actually happens stays the handler's call:
 // openAIForwardMayFailover compares OpenAICompactKeepaliveAdjustedWrittenSize
 // against its pre-Forward snapshot, so a request that already emitted output is
@@ -1872,6 +1879,7 @@ func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(
 	resp *http.Response,
 	account *Account,
 	passthrough bool,
+	bufferedSSE string,
 	terminalType string,
 	payload []byte,
 	message string,
@@ -1893,7 +1901,16 @@ func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(
 		headers = resp.Header
 		upstreamRequestID = strings.TrimSpace(resp.Header.Get("x-request-id"))
 	}
-	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, upstreamRequestID, payload, message, firstNonEmpty(canonicalModel...), headers)
+	failure := s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, upstreamRequestID, payload, message, firstNonEmpty(canonicalModel...), headers)
+	if failure.IsOpenAICodexTurnCapacity() {
+		forEachOpenAISSEFrame(bufferedSSE, func(event string, data []byte) {
+			if event != "error" && event != "response.failed" &&
+				(event == "response.output_item.added" || openAIStreamDataStartsClientOutput(string(data), event)) {
+				failure.NextAccountAction = NextAccountStop
+			}
+		})
+	}
+	return failure
 }
 
 func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
@@ -2445,7 +2462,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
 			return nil, compactErr
 		}
-		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, true, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
+		if failoverErr := s.nonStreamingTerminalFailureFailover(c, resp, account, true, bodyText, terminalType, terminalPayload, msg, mappedModel); failoverErr != nil {
 			return nil, failoverErr
 		}
 		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)

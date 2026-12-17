@@ -949,7 +949,7 @@ func (s *OpenAIGatewayService) writeOpenAIWSFallbackErrorResponse(c *gin.Context
 			Message:            upstreamMessage,
 		})
 	}
-	c.JSON(statusCode, gin.H{
+	writeOpenAIResponsesErrorJSON(c, statusCode, gin.H{
 		"error": gin.H{
 			"type":    errType,
 			"message": clientMessage,

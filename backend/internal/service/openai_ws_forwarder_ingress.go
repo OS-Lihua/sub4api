@@ -1048,6 +1048,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		eventCount := 0
 		tokenEventCount := 0
 		terminalEventCount := 0
+		capacityRecorded := false
 		replayCollector := &openAIWSToolCallReplayCollector{}
 		firstEventType := ""
 		lastEventType := ""
@@ -1094,10 +1095,25 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if openAIWSMessageShouldParseUsage(eventType, upstreamMessage) {
 				parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
 			}
+			capacityEvent := false
 			if eventType == "error" || eventType == "response.failed" {
 				markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
+				turnCapacity := isOpenAICodexTurnCapacity(account, http.StatusTooManyRequests, nil, upstreamMessage)
+				capacityEvent = turnCapacity || isOpenAICodexOverloadEvent(account, upstreamMessage)
+				if capacityEvent && !capacityRecorded {
+					headers := lease.HandshakeHeaders()
+					// The outer handler only owns the first request. Never replay
+					// that payload in place of a later turn or a continuation.
+					if turnCapacity && turn == 1 && originalPreviousID == "" && !wroteDownstream && !clientDisconnected &&
+						ctx.Err() == nil && GetOpsCyberPolicy(c) == nil && !gjson.GetBytes(upstreamMessage, "response.output.0").Exists() {
+						lease.MarkBroken()
+						return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, headers.Get("X-Request-ID"), upstreamMessage, extractOpenAISSEErrorMessage(upstreamMessage), mappedModel, headers)
+					}
+					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, upstreamMessage, extractOpenAISSEErrorMessage(upstreamMessage), headers, mappedModel)
+					capacityRecorded = true
+				}
 			}
-			if eventType == "error" {
+			if eventType == "error" && !capacityEvent {
 				s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(upstreamMessage)
 				statusCode := openAIWSRejectedFieldRetryHTTPStatus(upstreamMessage)
@@ -1269,7 +1285,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 			if isTerminalEvent {
-				terminalEvent := s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
+				terminalEvent := normalizeOpenAIWSTerminalEvent(eventType)
+				if !capacityEvent {
+					terminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
+				}
 				if items, completed := openAIWSSessionCompletedOutput(upstreamMessage, eventType); completed && !clientDisconnected && pendingAffinity != nil {
 					pool.sessionAffinities.bind(pendingAffinity, responseID, items)
 				} else {
