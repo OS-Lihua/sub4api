@@ -70,6 +70,7 @@ type AccountHandler struct {
 	codexTicketSettings     *service.SettingService
 	codexTicketGateway      *service.OpenAIGatewayService
 	codexDiagnostic         codexDiagnosticProbe
+	codexDiagnosticBank     func(context.Context, bool) (*service.CodexDiagnosticBank, error)
 	cfg                     *config.Config
 	opencodeGoUsage         *service.OpenCodeGoUsageService
 }

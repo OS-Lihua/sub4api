@@ -301,6 +301,7 @@ func (s *OpenAIGatewayService) storeOpenAICodexTicket(ctx context.Context, accou
 	s.openaiCodexTickets.Store(openAICodexTicketKey(account.ID, model), ticket)
 	return nil
 }
+
 // applyOpenAICodexTicket 在出站请求上补齐 x-codex-turn-state：仅当请求没有回带
 // 该头时注入已捕获的有效门票（客户端自己回合内的回带保持原样，见
 // applyOpenAICodexTicketWithGeneration）。请求路径不现场打票；仅在无票策略
@@ -517,6 +518,7 @@ func (s *OpenAIGatewayService) fireOpenAICodexTicketProbe(ctx context.Context, a
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	var deltas strings.Builder
 	var completed string
+	diagnosticFinished, diagnosticFailed := false, false
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "data:") {
@@ -524,13 +526,18 @@ func (s *OpenAIGatewayService) fireOpenAICodexTicketProbe(ctx context.Context, a
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if payload == "[DONE]" {
+			diagnosticFinished = true
 			break
 		}
 		eventType := gjson.Get(payload, "type").String()
+		if eventType == "response.failed" || eventType == "response.incomplete" || eventType == "error" {
+			diagnosticFailed = true
+		}
 		if eventType == "response.output_text.delta" {
 			deltas.WriteString(gjson.Get(payload, "delta").String())
 		}
 		if eventType == "response.completed" {
+			diagnosticFinished = true
 			gjson.Get(payload, "response.output").ForEach(func(_, message gjson.Result) bool {
 				message.Get("content").ForEach(func(_, part gjson.Result) bool {
 					if part.Get("type").String() == "output_text" {
@@ -544,6 +551,9 @@ func (s *OpenAIGatewayService) fireOpenAICodexTicketProbe(ctx context.Context, a
 	}
 	if err := scanner.Err(); err != nil {
 		return "", state, cookie, status, err
+	}
+	if status == http.StatusOK && isCodexTicketDiagnostic(ctx) && (!diagnosticFinished || diagnosticFailed) {
+		return "", state, cookie, status, errCodexNativeDiagnosticIncomplete
 	}
 	if deltas.Len() > 0 {
 		return deltas.String(), state, cookie, status, nil

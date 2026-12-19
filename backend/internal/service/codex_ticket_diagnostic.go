@@ -10,6 +10,8 @@ import (
 
 type codexTicketDiagnosticTargetKey struct{}
 
+var errCodexNativeDiagnosticIncomplete = errors.New("Codex diagnostic response did not complete successfully")
+
 func WithCodexTicketDiagnostic(ctx context.Context, accountID int64) context.Context {
 	return context.WithValue(ctx, codexTicketDiagnosticTargetKey{}, accountID)
 }
@@ -28,7 +30,7 @@ type CodexNativeDiagnostic struct {
 	Reason string
 }
 
-// RunCodexNativeDiagnostic 用账号自己的凭据打一发 ModelTrace 探测。
+// RunCodexNativeDiagnostic 用账号自己的凭据执行一次数字挑战请求。
 // challenge 必须由调用方先生成，保证请求正文与最终判定用同一次抽签。
 func (s *OpenAIGatewayService) RunCodexNativeDiagnostic(ctx context.Context, accountID int64, model string, challenge ModelTraceChallenge, timeout time.Duration) CodexNativeDiagnostic {
 	var result CodexNativeDiagnostic
@@ -84,6 +86,9 @@ func (s *OpenAIGatewayService) RunCodexNativeDiagnostic(ctx context.Context, acc
 		if errors.Is(probeErr, context.DeadlineExceeded) {
 			result.Reason = "timeout"
 		}
+		if errors.Is(probeErr, errCodexNativeDiagnosticIncomplete) {
+			result.Reason = "response_incomplete"
+		}
 		return result
 	}
 	if status != http.StatusOK {
@@ -101,38 +106,15 @@ func (s *OpenAIGatewayService) RunCodexNativeDiagnostic(ctx context.Context, acc
 // CodexDiagnosticVerdict 是一次降智判定。
 // Status: normal(正常) / degraded(疑似降智) / uncertain(不确定) / failed(请求失败)。
 type CodexDiagnosticVerdict struct {
-	Status         string
-	Reason         string
-	PredictedModel string
-	Probability    float64
-	ParsedCount    int
-}
-
-// EvaluateCodexDiagnostic 把探测输出与请求模型比对。
-//
-// 指纹库是闭集：请求的模型若不在库中（当前只有 gpt-6.1-sol），分类器永远
-// 不会返回它的 ID。此时用同系列参考类兜底判定——命中参考类报 uncertain
-// （库缺类，无法确认具体版本），命中其它任何 GPT 类才是 degraded。这样
-// 健康的 6.1-sol 不会被误判成降智，而降级到 5.6/其它系列仍会被抓到。
-func EvaluateCodexDiagnostic(model, output string, challenge ModelTraceChallenge) CodexDiagnosticVerdict {
-	prediction, _, err := ModelTracePredictCommitted(output, challenge.ExpectedCount)
-	verdict := CodexDiagnosticVerdict{Status: "failed", Reason: "insufficient_numbers", ParsedCount: prediction.ParsedCount}
-	if err != nil {
-		return verdict
-	}
-	verdict.PredictedModel = prediction.Model
-	verdict.Probability = prediction.Probability
-	if prediction.Model == model {
-		return CodexDiagnosticVerdict{Status: "normal", PredictedModel: prediction.Model, Probability: prediction.Probability, ParsedCount: prediction.ParsedCount}
-	}
-	if reference, ok := modelTraceDiagnosticReferenceClass[model]; ok {
-		if prediction.Model == reference {
-			verdict.Status = "uncertain"
-			verdict.Reason = "reference_class_unavailable"
-			return verdict
-		}
-	}
-	verdict.Status = "degraded"
-	verdict.Reason = "fingerprint_mismatch"
-	return verdict
+	Status             string   `json:"status"`
+	Reason             string   `json:"reason,omitempty"`
+	PredictedModel     string   `json:"predicted_model,omitempty"`
+	UpstreamModel      string   `json:"upstream_model,omitempty"`
+	Probability        *float64 `json:"probability,omitempty"`
+	ParsedCount        int      `json:"parsed_number_count,omitempty"`
+	HTTPStatus         int      `json:"http_status,omitempty"`
+	Detector           string   `json:"detector,omitempty"`
+	FingerprintVersion string   `json:"fingerprint_version,omitempty"`
+	Decision           string   `json:"decision,omitempty"`
+	UsedOutputs        int      `json:"used_outputs,omitempty"`
 }

@@ -9095,7 +9095,7 @@ import { ref, reactive, computed, onMounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
 import { PLATFORM_QUOTA_PLATFORMS } from "@/api/admin/users";
-import { fingerprint as fetchCodexFingerprint } from "@/api/admin/codexTickets";
+import { diagnosticFingerprint as fetchCodexFingerprint } from "@/api/admin/codexTickets";
 import {
   appendAuthSourceDefaultsToUpdateRequest,
   buildAuthSourceDefaultsState,

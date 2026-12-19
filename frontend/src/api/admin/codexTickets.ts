@@ -54,9 +54,14 @@ export interface TicketDiagnostic {
   status: 'normal' | 'degraded' | 'uncertain' | 'failed'
   reason?: string
   predicted_model?: string
+  upstream_model?: string
   probability?: number
   parsed_number_count?: number
   http_status?: number
+  detector?: string
+  fingerprint_version?: string
+  decision?: 'scored' | 'partial' | 'unscorable' | 'not_model'
+  used_outputs?: number
 }
 
 const base = (id: number) => `/admin/accounts/${id}`
@@ -68,6 +73,15 @@ export async function fingerprint(): Promise<{ commit: string; models: string[] 
 
 export async function refreshFingerprint(): Promise<{ commit: string; models: string[] }> {
   const { data } = await apiClient.post('/admin/accounts/codex-ticket-fingerprint/refresh')
+  return data
+}
+
+// Degradation checks use Dubias independently of the ticket fingerprint bank.
+export async function diagnosticFingerprint(refresh = false, accountID?: number): Promise<{ detector: 'dubias'; commit: string; models: string[] }> {
+  const path = accountID == null ? '/admin/accounts/codex-diagnostic-fingerprint' : `${base(accountID)}/codex-diagnostic-models`
+  const { data } = refresh
+    ? await apiClient.post(`${path}/refresh`, undefined, { timeout: 120000 })
+    : await apiClient.get(path, { timeout: 120000 })
   return data
 }
 

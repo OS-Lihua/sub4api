@@ -32,10 +32,10 @@ const (
 	codexAutoDegradationCheckDefaultBlockMinutes    = 30
 	// 运行器扫描周期：以分钟粒度发现到期账号，具体间隔由设置决定。
 	codexAutoDegradationCheckCycleInterval = time.Minute
-	// 单轮最多处理的账号数：探测是账号原生的完整 ModelTrace 请求，
+	// 单轮最多处理的账号数：探测是账号原生的三次 Dubias 请求，
 	// 顺序执行且每发有独立超时，必须限制单轮工作量。
 	codexAutoDegradationCheckMaxPerRun = 8
-	// 单发探测超时，与手动降智检测入口保持一致（120s）。
+	// 每个模型整轮采样及评分的超时，与手动检测一致（120s）。
 	codexAutoDegradationCheckProbeTimeout = 120 * time.Second
 	// 单轮运行上下文上限：maxPerRun × probeTimeout 之外再留余量，
 	// Stop() 取消父上下文时同样立刻生效，绝不泄漏 goroutine。
@@ -70,9 +70,8 @@ func DefaultCodexAutoDegradationCheckSettings() *CodexAutoDegradationCheckSettin
 }
 
 // ValidateCodexAutoDegradationCheckSettings 是保存路径的校验入口：
-// interval/block ≥ 1；models 必须非空、无重复，且都是
-// ModelTraceDiagnosticModels() 的子集——指纹库换代后失效的模型在保存时
-// 直接拒绝并给出明确报错，而不是静默带病运行。
+// interval/block ≥ 1；models 必须非空、无重复且使用 GPT 模型名。
+// 库内成员在每轮探测前校验，保存设置不依赖外部数据服务可用性。
 func ValidateCodexAutoDegradationCheckSettings(settings *CodexAutoDegradationCheckSettings) error {
 	if settings == nil {
 		return infraerrors.BadRequest("INVALID_CODEX_AUTO_DEGRADATION_CHECK_SETTINGS", "settings cannot be nil")
@@ -86,17 +85,12 @@ func ValidateCodexAutoDegradationCheckSettings(settings *CodexAutoDegradationChe
 	if len(settings.Models) == 0 {
 		return infraerrors.BadRequest("INVALID_CODEX_AUTO_DEGRADATION_CHECK_MODELS", "models must not be empty")
 	}
-	allowed, err := ModelTraceDiagnosticModels()
-	if err != nil {
-		return fmt.Errorf("load diagnostic model list: %w", err)
-	}
-	allowedSet := make(map[string]struct{}, len(allowed))
-	for _, model := range allowed {
-		allowedSet[model] = struct{}{}
+	if len(settings.Models) > 32 {
+		return infraerrors.BadRequest("INVALID_CODEX_AUTO_DEGRADATION_CHECK_MODELS", "select up to 32 models")
 	}
 	seen := make(map[string]struct{}, len(settings.Models))
 	for _, model := range settings.Models {
-		if _, ok := allowedSet[model]; !ok {
+		if !strings.HasPrefix(model, "gpt-") || len(model) <= len("gpt-") || len(model) > 128 || strings.ContainsAny(model, " \t\r\n") {
 			return infraerrors.BadRequest(
 				"INVALID_CODEX_AUTO_DEGRADATION_CHECK_MODELS",
 				fmt.Sprintf("unknown diagnostic model %q", model),
@@ -154,12 +148,17 @@ func normalizeCodexAutoDegradationCheckSettings(settings *CodexAutoDegradationCh
 // CodexAutoDegradationProbeResult 保留请求模型与该次探测的实际判定。
 // 未获得预测时省略预测模型和概率，解析失败仍可保留实际已解析数量。
 type CodexAutoDegradationProbeResult struct {
-	Model          string   `json:"model"`
-	Status         string   `json:"status"`
-	PredictedModel string   `json:"predicted_model,omitempty"`
-	Probability    *float64 `json:"probability,omitempty"`
-	ParsedCount    *int     `json:"parsed_count,omitempty"`
-	Reason         string   `json:"reason,omitempty"`
+	Model              string   `json:"model"`
+	Status             string   `json:"status"`
+	PredictedModel     string   `json:"predicted_model,omitempty"`
+	UpstreamModel      string   `json:"upstream_model,omitempty"`
+	Probability        *float64 `json:"probability,omitempty"`
+	Detector           string   `json:"detector,omitempty"`
+	FingerprintVersion string   `json:"fingerprint_version,omitempty"`
+	Decision           string   `json:"decision,omitempty"`
+	UsedOutputs        int      `json:"used_outputs,omitempty"`
+	ParsedCount        *int     `json:"parsed_count,omitempty"`
+	Reason             string   `json:"reason,omitempty"`
 }
 
 // CodexAutoDegradationCheckState 是保存在 accounts.extra 中的每账号调度状态。
@@ -257,7 +256,7 @@ type codexAutoDegradationProbe interface {
 }
 
 // codexAutoDegradationGatewayProbe 是生产实现：走 OpenAIGatewayService 的
-// 号原生 ModelTrace 探测 + 统一评分。
+// 号原生三份采样 + 官方 Dubias SDK 评分。
 type codexAutoDegradationGatewayProbe struct {
 	gateway *OpenAIGatewayService
 	timeout time.Duration
@@ -267,23 +266,14 @@ func (p *codexAutoDegradationGatewayProbe) ProbeCodexAutoDegradation(ctx context
 	if p == nil || p.gateway == nil {
 		return CodexDiagnosticVerdict{Status: codexAutoDegradationStatusFailed}, errors.New("codex degradation probe unavailable")
 	}
-	challenge, err := NewModelTraceChallenge()
-	if err != nil {
-		return CodexDiagnosticVerdict{Status: codexAutoDegradationStatusFailed}, fmt.Errorf("generate model trace challenge: %w", err)
-	}
-	result := p.gateway.RunCodexNativeDiagnostic(ctx, accountID, model, challenge, p.timeout)
-	if result.Reason != "" {
-		// 请求/HTTP/输出不可评分：按探测失败处理，绝不能当作降智或健康。
-		return CodexDiagnosticVerdict{Status: codexAutoDegradationStatusFailed, Reason: result.Reason}, nil
-	}
-	return EvaluateCodexDiagnostic(model, result.Output, challenge), nil
+	return RunCodexDubiasDiagnostic(ctx, p.gateway, nil, accountID, model, p.timeout), nil
 }
 
 // CodexAutoDegradationCheckService 是“自动降智检测”后台运行器：
 // 每个到期的 OpenAI oauth/setup-token 活跃账号顺序执行账号原生探测，
 // degraded → 临时停调 block_minutes（到点复查并续期），
-// normal/uncertain → 解除本功能写入的封锁并按 interval_minutes 复检，
-// failed → 不封锁、不解封，按 interval_minutes 重试。
+// normal → 解除本功能写入的封锁并按 interval_minutes 复检，
+// failed/uncertain → 不封锁、不解封，按 interval_minutes 重试。
 type CodexAutoDegradationCheckService struct {
 	accountRepo      AccountRepository
 	settingService   *SettingService
@@ -516,9 +506,9 @@ func (s *CodexAutoDegradationCheckService) currentTime() time.Time {
 //   - 尚未到期（含未来 next_check_at）→ 直接跳过，不产生任何写入；
 //   - degraded → SetTempUnschedulable(now+block_minutes, 带标记 reason)，
 //     next_check_at = now+block_minutes，复查时仍降级则续期；
-//   - normal/uncertain → 若当前封锁 reason 带本功能标记则解除，
+//   - normal → 若当前封锁 reason 带本功能标记则解除，
 //     next_check_at = now+interval_minutes；
-//   - failed（请求/HTTP/评分失败）→ 不封锁、不解封，next_check_at = now+interval_minutes。
+//   - failed/uncertain → 不封锁、不解封，next_check_at = now+interval_minutes。
 func (s *CodexAutoDegradationCheckService) runAccountCheck(ctx context.Context, accountID int64, settings *CodexAutoDegradationCheckSettings) error {
 	if s == nil || s.accountRepo == nil || settings == nil {
 		return nil
@@ -563,10 +553,10 @@ func (s *CodexAutoDegradationCheckService) runAccountCheck(ctx context.Context, 
 		}
 		state.BlockedUntil = &until
 		state.NextCheckAt = until
-	case codexAutoDegradationStatusFailed:
-		// 探测失败绝不封锁、也绝不解除任何封锁。
+	case codexAutoDegradationStatusFailed, codexAutoDegradationStatusUncertain:
+		// 失败或证据不足不封锁、也不提前解除已有封锁。
 		state.NextCheckAt = now.Add(interval)
-	default: // normal / uncertain
+	case codexAutoDegradationStatusNormal:
 		state.NextCheckAt = now.Add(interval)
 		if account.TempUnschedulableUntil != nil && IsCodexAutoDegradationCheckReason(account.TempUnschedulableReason) {
 			if s.rateLimitService == nil {
@@ -585,7 +575,7 @@ func (s *CodexAutoDegradationCheckService) runAccountCheck(ctx context.Context, 
 
 // probeModels 顺序探测全部配置模型并合并判定：
 // 任一 degraded → degraded；否则任一 failed → failed；否则任一 uncertain →
-// uncertain（与 normal 同属健康）；全 normal → normal。
+// uncertain；全 normal → normal。
 func (s *CodexAutoDegradationCheckService) probeModels(ctx context.Context, accountID int64, models []string) (string, string, []CodexAutoDegradationProbeResult) {
 	results := make([]CodexAutoDegradationProbeResult, 0, len(models))
 	var degraded []string
@@ -611,11 +601,17 @@ func (s *CodexAutoDegradationCheckService) probeModels(ctx context.Context, acco
 			PredictedModel: verdict.PredictedModel,
 			Reason:         verdict.Reason,
 		}
-		if verdict.PredictedModel != "" {
-			result.Probability = &verdict.Probability
-		}
+		result.Probability = verdict.Probability
+		result.Detector, result.FingerprintVersion = verdict.Detector, verdict.FingerprintVersion
+		result.UpstreamModel = verdict.UpstreamModel
+		result.Decision, result.UsedOutputs = verdict.Decision, verdict.UsedOutputs
 		if verdict.PredictedModel != "" || verdict.ParsedCount > 0 {
 			result.ParsedCount = &verdict.ParsedCount
+		}
+		if verdict.Reason == "model_not_supported" {
+			result.Status = "skipped"
+			results = append(results, result)
+			continue
 		}
 		switch verdict.Status {
 		case codexAutoDegradationStatusDegraded:
@@ -640,6 +636,19 @@ func (s *CodexAutoDegradationCheckService) probeModels(ctx context.Context, acco
 	}
 	if uncertain {
 		return codexAutoDegradationStatusUncertain, "", results
+	}
+	allSkipped := len(results) == 0
+	if len(results) > 0 {
+		allSkipped = true
+		for _, result := range results {
+			if result.Status != "skipped" {
+				allSkipped = false
+				break
+			}
+		}
+	}
+	if allSkipped {
+		return codexAutoDegradationStatusUncertain, "no_supported_diagnostic_models", results
 	}
 	return codexAutoDegradationStatusNormal, "", results
 }

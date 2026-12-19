@@ -302,7 +302,7 @@ func TestCodexAutoDegradationCheckSettingsValidation(t *testing.T) {
 	require.ErrorContains(t, err, "block_minutes must be at least 1")
 
 	unknownModel := *valid
-	unknownModel.Models = []string{"gpt-9-does-not-exist"}
+	unknownModel.Models = []string{"claude-opus-5"}
 	_, err = settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: &unknownModel})
 	require.ErrorContains(t, err, "unknown diagnostic model")
 
@@ -458,7 +458,7 @@ func TestCodexAutoDegradationCheckHealthyClearsOnlyOwnBlocks(t *testing.T) {
 			repo.mu.Unlock()
 
 			state := repo.storedState(t, account.ID)
-			require.Equal(t, "uncertain", state.Status, "uncertain counts as healthy")
+			require.Equal(t, "uncertain", state.Status, "uncertain does not change the block")
 			require.Equal(t, base.Add(10*time.Minute), state.NextCheckAt)
 		}
 	})
@@ -613,9 +613,9 @@ func TestCodexAutoDegradationCheckPersistsProbeEvidence(t *testing.T) {
 	probe := &codexDegradationProbeStub{next: func(_ int64, model string) (CodexDiagnosticVerdict, error) {
 		switch model {
 		case "gpt-6.1-sol":
-			return CodexDiagnosticVerdict{Status: "degraded", PredictedModel: "gpt-5.6", Probability: 0.875, ParsedCount: 64, Reason: "fingerprint_mismatch"}, nil
+			return CodexDiagnosticVerdict{Status: "degraded", PredictedModel: "gpt-5.6", Probability: func() *float64 { v := 0.875; return &v }(), ParsedCount: 64, Reason: "fingerprint_mismatch"}, nil
 		case "gpt-6-astra":
-			return CodexDiagnosticVerdict{Status: "normal", PredictedModel: "gpt-6-astra", Probability: 0.95, ParsedCount: 64}, nil
+			return CodexDiagnosticVerdict{Status: "normal", PredictedModel: "gpt-6-astra", Probability: func() *float64 { v := 0.95; return &v }(), ParsedCount: 64}, nil
 		case "partial":
 			return CodexDiagnosticVerdict{Status: "failed", ParsedCount: 3, Reason: "insufficient_numbers"}, nil
 		default:

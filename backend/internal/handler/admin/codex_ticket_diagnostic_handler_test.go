@@ -6,12 +6,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	lmfpd "github.com/Ikaleio/dubias/sdk/go"
 	"github.com/MACOS-DO/sub4api/internal/server/middleware"
 	"github.com/MACOS-DO/sub4api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -19,38 +18,47 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// fakeCodexDiagnosticProbe 只记录调用并按模型返回结果，用来把 handler 自身的
-// 行为（模型校验、挑战抽签、结果映射、取消）与真实上游隔离开。
 type fakeCodexDiagnosticProbe struct {
-	calls      int
-	accountID  int64
-	timeout    time.Duration
-	challenges map[string]service.ModelTraceChallenge
-	outputs    map[string]string
-	reasons    map[string]string
-	statuses   map[string]int
-	onCall     func(model string)
+	supportedModels []string
+	modelsError     error
+	calls           int
+	accountID       int64
+	timeout         time.Duration
+	challenges      map[string][]service.ModelTraceChallenge
+	reasons         map[string]string
+	statuses        map[string]int
+	onCall          func(string)
 }
 
+func (f *fakeCodexDiagnosticProbe) CodexDiagnosticBankForAccount(_ context.Context, _ int64, bank *service.CodexDiagnosticBank) (*service.CodexDiagnosticBank, error) {
+	if f.modelsError != nil {
+		return nil, f.modelsError
+	}
+	filtered := *bank
+	if f.supportedModels != nil {
+		filtered.Models = f.supportedModels
+	}
+	return &filtered, nil
+}
 func (f *fakeCodexDiagnosticProbe) RunCodexNativeDiagnostic(_ context.Context, accountID int64, model string, challenge service.ModelTraceChallenge, timeout time.Duration) service.CodexNativeDiagnostic {
 	f.calls++
-	f.accountID = accountID
-	f.timeout = timeout
+	f.accountID, f.timeout = accountID, timeout
 	if f.challenges == nil {
-		f.challenges = make(map[string]service.ModelTraceChallenge, 1)
+		f.challenges = map[string][]service.ModelTraceChallenge{}
 	}
-	f.challenges[model] = challenge
-	result := service.CodexNativeDiagnostic{
-		Output:     f.outputs[model],
-		HTTPStatus: f.statuses[model],
-		Reason:     f.reasons[model],
-	}
+	f.challenges[model] = append(f.challenges[model], challenge)
 	if f.onCall != nil {
 		f.onCall(model)
 	}
-	return result
+	return service.CodexNativeDiagnostic{Output: strings.Repeat("47 203 12 ", 110), Reason: f.reasons[model], HTTPStatus: f.statuses[model]}
 }
 
+type fakeCodexDiagnosticScorer struct{}
+
+func (*fakeCodexDiagnosticScorer) Analyze(outputs []lmfpd.Output, strict bool) (*lmfpd.Analysis, error) {
+	p := 0.99
+	return &lmfpd.Analysis{Decision: "scored", Prediction: "gpt-5.4", Probability: &p, ProbabilityStatus: "reference_calibrated", UsedOutputs: len(outputs)}, nil
+}
 func newCodexDiagnosticHandler(t *testing.T, models []string, probe codexDiagnosticProbe) (*AccountHandler, *gin.Context, *httptest.ResponseRecorder) {
 	t.Helper()
 	payload, err := json.Marshal(map[string]any{"models": models})
@@ -61,134 +69,86 @@ func newCodexDiagnosticHandler(t *testing.T, models []string, probe codexDiagnos
 	client.Request.Header.Set("Content-Type", "application/json")
 	client.Params = gin.Params{{Key: "id", Value: "41"}}
 	client.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 17})
-	return &AccountHandler{codexDiagnostic: probe}, client, writer
+	handler := &AccountHandler{codexDiagnostic: probe, codexDiagnosticBank: func(context.Context, bool) (*service.CodexDiagnosticBank, error) {
+		return &service.CodexDiagnosticBank{Scorer: &fakeCodexDiagnosticScorer{}, Version: "dubias-build", Models: []string{"gpt-5.4", "gpt-5.5", "gpt-6-astra", "gpt-6.1-sol"}}, nil
+	}}
+	return handler, client, writer
 }
-
-func TestCodexDiagnosticRunsAccountNativeProbePerModel(t *testing.T) {
-	probe := &fakeCodexDiagnosticProbe{
-		outputs: map[string]string{
-			"gpt-5.4": strings.Repeat("1 ", 170),
-			"gpt-5.5": strings.Repeat("1 ", 170),
-		},
-		statuses: map[string]int{"gpt-5.4": http.StatusOK, "gpt-5.5": http.StatusOK},
-	}
-	handler, client, writer := newCodexDiagnosticHandler(t, []string{"gpt-5.4", "gpt-5.5"}, probe)
-	challenges := []service.ModelTraceChallenge{
-		{Prompt: "first challenge: 292 个 1 到 355 的整数", ExpectedCount: 292},
-		{Prompt: "second challenge: 332 个 1 到 355 的整数", ExpectedCount: 332},
-	}
-	generated := 0
-	handler.diagnoseCodexModels(client, func() (service.ModelTraceChallenge, error) {
-		require.Less(t, generated, len(challenges))
-		challenge := challenges[generated]
-		generated++
-		return challenge, nil
-	})
-
-	require.Equal(t, http.StatusOK, writer.Code)
-	require.Equal(t, 2, generated)
-	require.Equal(t, 2, probe.calls)
-	require.EqualValues(t, 41, probe.accountID)
-	require.Equal(t, 120*time.Second, probe.timeout)
-	// 请求与判定必须共用同一次抽签：第 i 个模型拿到第 i 个挑战。
-	require.Equal(t, challenges[0], probe.challenges["gpt-5.4"])
-	require.Equal(t, challenges[1], probe.challenges["gpt-5.5"])
-
-	items := gjson.GetBytes(writer.Body.Bytes(), "data.items").Array()
-	require.Len(t, items, 2)
-	require.NotEqual(t, "insufficient_numbers", items[0].Get("reason").String())
-	require.NotEmpty(t, items[0].Get("predicted_model").String())
-	require.Equal(t, "insufficient_numbers", items[1].Get("reason").String())
-	require.Equal(t, "failed", items[1].Get("status").String())
-	for _, item := range items {
-		require.EqualValues(t, 170, item.Get("parsed_number_count").Int())
-	}
-}
-
-func TestCodexDiagnosticChallengeGenerationFailureDoesNotSendRequest(t *testing.T) {
+func TestCodexDiagnosticRunsThreeAccountNativeProbesPerModel(t *testing.T) {
 	probe := &fakeCodexDiagnosticProbe{}
-	handler, client, writer := newCodexDiagnosticHandler(t, []string{"gpt-5.4"}, probe)
-	generated := 0
-	handler.diagnoseCodexModels(client, func() (service.ModelTraceChallenge, error) {
-		generated++
-		return service.ModelTraceChallenge{}, errors.New("entropy unavailable")
-	})
-	require.Equal(t, http.StatusOK, writer.Code)
-	require.Equal(t, 1, generated)
-	require.Zero(t, probe.calls)
-	item := gjson.GetBytes(writer.Body.Bytes(), "data.items.0")
-	require.Equal(t, "failed", item.Get("status").String())
-	require.Equal(t, "challenge_generation_failed", item.Get("reason").String())
-	require.False(t, item.Get("http_status").Exists())
-}
-
-func TestCodexDiagnosticDefaultUsesModelTraceChallenge(t *testing.T) {
-	probe := &fakeCodexDiagnosticProbe{outputs: map[string]string{"gpt-5.4": "1"}}
-	handler, client, writer := newCodexDiagnosticHandler(t, []string{"gpt-5.4"}, probe)
+	handler, client, writer := newCodexDiagnosticHandler(t, []string{"gpt-5.4", "gpt-5.5"}, probe)
 	handler.DiagnoseCodexModels(client)
 	require.Equal(t, http.StatusOK, writer.Code)
-	require.Equal(t, 1, probe.calls)
-	match := regexp.MustCompile(` ([0-9]+) 个 1 到 355`).FindStringSubmatch(probe.challenges["gpt-5.4"].Prompt)
-	require.Len(t, match, 2)
-	count, err := strconv.Atoi(match[1])
-	require.NoError(t, err)
-	require.GreaterOrEqual(t, count, 292)
-	require.LessOrEqual(t, count, 332)
-	require.Equal(t, "insufficient_numbers", gjson.GetBytes(writer.Body.Bytes(), "data.items.0.reason").String())
+	require.Equal(t, 6, probe.calls)
+	require.EqualValues(t, 41, probe.accountID)
+	require.Equal(t, 120*time.Second, probe.timeout)
+	for _, model := range []string{"gpt-5.4", "gpt-5.5"} {
+		require.Len(t, probe.challenges[model], 3)
+		counts := map[int]bool{}
+		for _, challenge := range probe.challenges[model] {
+			require.NotEmpty(t, challenge.Prompt)
+			require.GreaterOrEqual(t, challenge.ExpectedCount, 292)
+			require.LessOrEqual(t, challenge.ExpectedCount, 332)
+			require.False(t, counts[challenge.ExpectedCount])
+			counts[challenge.ExpectedCount] = true
+		}
+	}
+	items := gjson.GetBytes(writer.Body.Bytes(), "data.items").Array()
+	require.Len(t, items, 2)
+	require.Equal(t, "normal", items[0].Get("status").String())
+	require.Equal(t, "degraded", items[1].Get("status").String())
+	require.Equal(t, "dubias", items[0].Get("detector").String())
+	require.Equal(t, "dubias-build", items[0].Get("fingerprint_version").String())
+	require.EqualValues(t, 3, items[0].Get("used_outputs").Int())
 }
-
 func TestCodexDiagnosticValidatesModels(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		models []string
 		status int
 	}{
-		{"unknown model rejected", []string{"gpt-7-nope"}, http.StatusBadRequest},
+		{"unknown rejected", []string{"gpt-7-nope"}, http.StatusBadRequest},
 		{"duplicate rejected", []string{"gpt-5.4", "gpt-5.4"}, http.StatusBadRequest},
-		{"fingerprint-less catalog model accepted", []string{"gpt-6.1-sol"}, http.StatusOK},
+		{"empty rejected", nil, http.StatusBadRequest},
+		{"Dubias catalog model accepted", []string{"gpt-6.1-sol"}, http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			probe := &fakeCodexDiagnosticProbe{outputs: map[string]string{"gpt-6.1-sol": "1"}}
+			probe := &fakeCodexDiagnosticProbe{}
 			handler, client, writer := newCodexDiagnosticHandler(t, tc.models, probe)
 			handler.DiagnoseCodexModels(client)
 			require.Equal(t, tc.status, writer.Code)
 			if tc.status == http.StatusBadRequest {
-				require.Zero(t, probe.calls, "invalid models must not reach the upstream probe")
+				require.Zero(t, probe.calls)
 			} else {
-				require.Equal(t, 1, probe.calls)
+				require.Equal(t, 3, probe.calls)
 			}
 		})
 	}
 }
-
 func TestCodexDiagnosticProbeFailureKeepsStatusFailed(t *testing.T) {
-	probe := &fakeCodexDiagnosticProbe{
-		reasons:  map[string]string{"gpt-6-astra": "credentials"},
-		statuses: map[string]int{"gpt-6-astra": http.StatusServiceUnavailable},
-	}
+	probe := &fakeCodexDiagnosticProbe{reasons: map[string]string{"gpt-6-astra": "credentials"}, statuses: map[string]int{"gpt-6-astra": http.StatusServiceUnavailable}}
 	handler, client, writer := newCodexDiagnosticHandler(t, []string{"gpt-6-astra"}, probe)
 	handler.DiagnoseCodexModels(client)
 	require.Equal(t, http.StatusOK, writer.Code)
+	require.Equal(t, 1, probe.calls)
 	item := gjson.GetBytes(writer.Body.Bytes(), "data.items.0")
 	require.Equal(t, "failed", item.Get("status").String())
 	require.Equal(t, "credentials", item.Get("reason").String())
 	require.EqualValues(t, http.StatusServiceUnavailable, item.Get("http_status").Int())
-	require.False(t, item.Get("predicted_model").Exists())
+	require.False(t, item.Get("probability").Exists())
 }
-
 func TestCodexDiagnosticCancellationStopsFollowingModels(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	probe := &fakeCodexDiagnosticProbe{}
-	probe.onCall = func(string) { cancel() }
+	probe := &fakeCodexDiagnosticProbe{onCall: func(string) { cancel() }}
 	handler, client, writer := newCodexDiagnosticHandler(t, []string{"gpt-6-astra", "gpt-5.4"}, probe)
 	client.Request = client.Request.WithContext(ctx)
 	handler.DiagnoseCodexModels(client)
 	require.Equal(t, 1, probe.calls)
 	require.True(t, gjson.GetBytes(writer.Body.Bytes(), "data.canceled").Bool())
 	require.Len(t, gjson.GetBytes(writer.Body.Bytes(), "data.items").Array(), 1)
+	require.Equal(t, "failed", gjson.GetBytes(writer.Body.Bytes(), "data.items.0.status").String())
 }
-
 func TestCodexDiagnosticCanceledBeforeFirstModelDoesNotSend(t *testing.T) {
 	probe := &fakeCodexDiagnosticProbe{}
 	handler, client, writer := newCodexDiagnosticHandler(t, []string{"gpt-5.4"}, probe)
@@ -198,12 +158,60 @@ func TestCodexDiagnosticCanceledBeforeFirstModelDoesNotSend(t *testing.T) {
 	handler.DiagnoseCodexModels(client)
 	require.Zero(t, probe.calls)
 	require.True(t, gjson.GetBytes(writer.Body.Bytes(), "data.canceled").Bool())
-	require.Empty(t, gjson.GetBytes(writer.Body.Bytes(), "data.items").Array())
 }
-
 func TestCodexDiagnosticUnavailableWithoutProbe(t *testing.T) {
 	handler, client, writer := newCodexDiagnosticHandler(t, []string{"gpt-5.4"}, nil)
 	handler.DiagnoseCodexModels(client)
 	require.Equal(t, http.StatusUnprocessableEntity, writer.Code)
-	require.Contains(t, writer.Body.String(), "CODEX_TICKET_UNAVAILABLE")
+}
+func TestCodexDiagnosticBankUnavailableDoesNotProbe(t *testing.T) {
+	probe := &fakeCodexDiagnosticProbe{}
+	handler, client, writer := newCodexDiagnosticHandler(t, []string{"gpt-5.4"}, probe)
+	handler.codexDiagnosticBank = func(context.Context, bool) (*service.CodexDiagnosticBank, error) {
+		return nil, errors.New("data unavailable")
+	}
+	handler.DiagnoseCodexModels(client)
+	require.Equal(t, http.StatusInternalServerError, writer.Code)
+	require.Zero(t, probe.calls)
+}
+func TestCodexDiagnosticFingerprintUsesDubiasCatalog(t *testing.T) {
+	for _, refresh := range []bool{false, true} {
+		handler, client, writer := newCodexDiagnosticHandler(t, nil, nil)
+		loader := handler.codexDiagnosticBank
+		handler.codexDiagnosticBank = func(ctx context.Context, force bool) (*service.CodexDiagnosticBank, error) {
+			require.Equal(t, refresh, force)
+			return loader(ctx, force)
+		}
+		handler.codexDiagnosticFingerprint(client, refresh)
+		require.Equal(t, http.StatusOK, writer.Code)
+		require.Equal(t, "dubias", gjson.GetBytes(writer.Body.Bytes(), "data.detector").String())
+		require.Equal(t, "dubias-build", gjson.GetBytes(writer.Body.Bytes(), "data.commit").String())
+		require.Contains(t, writer.Body.String(), "gpt-6.1-sol")
+	}
+}
+
+func TestCodexDiagnosticRejectsModelOutsideAccountList(t *testing.T) {
+	probe := &fakeCodexDiagnosticProbe{supportedModels: []string{"gpt-5.4"}}
+	handler, client, writer := newCodexDiagnosticHandler(t, []string{"gpt-5.5"}, probe)
+	handler.DiagnoseCodexModels(client)
+	require.Equal(t, http.StatusBadRequest, writer.Code)
+	require.Zero(t, probe.calls)
+}
+func TestCodexDiagnosticAccountModelEndpointNeverReturnsGlobalFallback(t *testing.T) {
+	for _, models := range [][]string{{"gpt-5.4"}, {}} {
+		probe := &fakeCodexDiagnosticProbe{supportedModels: models}
+		handler, client, writer := newCodexDiagnosticHandler(t, nil, probe)
+		handler.GetCodexDiagnosticModels(client)
+		require.Equal(t, http.StatusOK, writer.Code)
+		result := gjson.GetBytes(writer.Body.Bytes(), "data.models").Array()
+		require.Len(t, result, len(models))
+		require.Zero(t, probe.calls)
+	}
+}
+func TestCodexDiagnosticAccountModelsDiscoveryFailureStopsProbe(t *testing.T) {
+	probe := &fakeCodexDiagnosticProbe{modelsError: errors.New("catalog unavailable")}
+	handler, client, writer := newCodexDiagnosticHandler(t, []string{"gpt-5.4"}, probe)
+	handler.DiagnoseCodexModels(client)
+	require.Equal(t, http.StatusInternalServerError, writer.Code)
+	require.Zero(t, probe.calls)
 }

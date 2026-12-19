@@ -175,3 +175,17 @@ func TestRunCodexNativeDiagnosticUnknownAccount(t *testing.T) {
 	require.Equal(t, 0, calls, "unknown account must not reach upstream")
 	require.Equal(t, 0, result.HTTPStatus)
 }
+
+func TestRunCodexNativeDiagnosticRejectsUnfinishedOrFailedNumericOutput(t *testing.T) {
+	for _, ending := range []string{"", "data: {\"type\":\"response.failed\"}\n\ndata: [DONE]\n\n", "data: {\"type\":\"response.incomplete\"}\n\ndata: [DONE]\n\n"} {
+		upstream := &codexTicketFuncUpstream{do: func(*http.Request) (*http.Response, error) {
+			response := codexTicketResponse()
+			response.Body = io.NopCloser(strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"47 203 12 189\"}\n\n" + ending))
+			return response, nil
+		}}
+		svc, account, _ := challengeHarvestService(t, upstream)
+		result := svc.RunCodexNativeDiagnostic(context.Background(), account.ID, "gpt-6-astra", ModelTraceChallenge{Prompt: "challenge", ExpectedCount: 4}, time.Second)
+		require.Equal(t, "response_incomplete", result.Reason)
+		require.Empty(t, result.Output)
+	}
+}

@@ -35,7 +35,7 @@
           <details class="mt-2 text-xs text-gray-500 dark:text-dark-400 md:mt-6 md:border-t md:border-gray-200 md:pt-2 dark:md:border-dark-700">
             <summary class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 text-gray-700 dark:text-dark-200">{{ text('info') }}<Icon name="chevronDown" size="sm" /></summary>
             <p class="mb-3 leading-6">{{ text('templateHint') }}</p>
-            <div class="mb-3 flex flex-wrap justify-between gap-2"><span>{{ text('fingerprint') }}</span><span class="break-all font-mono" :title="fingerprintCommit">{{ fingerprintCommit ? fingerprintCommit.slice(0, 12) : '—' }}</span></div>
+            <div class="mb-3 flex flex-wrap justify-between gap-2"><span>{{ text('fingerprint') }}</span><span class="break-all font-mono" :title="fingerprintCommit">{{ fingerprintCommit ? fingerprintCommit.slice(0, 19) : '—' }}</span></div>
             <button type="button" class="btn btn-secondary min-h-9 !px-3 !py-1.5 !text-xs" :disabled="modelsLoading || diagnosing" @click="loadModels(true)">{{ text('updateBank') }}</button>
           </details>
         </aside>
@@ -94,9 +94,11 @@
                 <div><dt class="text-gray-500 dark:text-dark-400">{{ text('prediction') }}</dt><dd class="mt-1 break-all font-mono text-gray-800 dark:text-dark-200">{{ entry.result.predicted_model || '—' }}</dd></div>
                 <div><dt class="text-gray-500 dark:text-dark-400">{{ text('probability') }}</dt><dd class="mt-1 text-gray-800 dark:text-dark-200">{{ entry.result.probability == null ? '—' : (entry.result.probability * 100).toFixed(1) + '%' }}</dd></div>
               </template>
+              <div v-if="entry.result.upstream_model && entry.result.upstream_model !== entry.model"><dt class="text-gray-500 dark:text-dark-400">{{ text('upstreamModel') }}</dt><dd class="mt-1 break-all font-mono text-gray-800 dark:text-dark-200">{{ entry.result.upstream_model }}</dd></div>
+              <div v-if="entry.result.detector"><dt class="text-gray-500 dark:text-dark-400">Dubias</dt><dd class="mt-1 text-gray-800 dark:text-dark-200">{{ text('samples', { count: entry.result.used_outputs ?? 0 }) }}</dd></div>
               <div v-if="entry.result.reason" class="sm:col-span-2"><dt class="text-gray-500 dark:text-dark-400">{{ text('reason') }}</dt><dd class="mt-1 whitespace-pre-wrap break-words text-gray-800 [overflow-wrap:anywhere] dark:text-dark-200">{{ entry.result.reason === 'template_invalid' ? text('templateInvalid') : entry.result.reason }}</dd></div>
               <div v-if="entry.result.http_status" class="sm:col-span-2"><dt class="text-gray-500 dark:text-dark-400">{{ text('httpStatus') }}</dt><dd class="mt-1 break-all text-gray-800 dark:text-dark-200">HTTP {{ entry.result.http_status }}</dd></div>
-              <div class="sm:col-span-2"><dt class="text-gray-500 dark:text-dark-400">{{ text('fingerprint') }}</dt><dd class="mt-1 break-all font-mono text-gray-800 dark:text-dark-200">{{ diagnosticRun.fingerprintCommit || '—' }}</dd></div>
+              <div class="sm:col-span-2"><dt class="text-gray-500 dark:text-dark-400">{{ text('fingerprint') }}</dt><dd class="mt-1 break-all font-mono text-gray-800 dark:text-dark-200">{{ entry.result.fingerprint_version || diagnosticRun.fingerprintCommit || '—' }}</dd></div>
             </dl>
           </article>
         </div>
@@ -171,7 +173,7 @@ async function loadModels(refresh = false) {
   modelsLoading.value = true
   modelsError.value = ''
   try {
-    const bank = await (refresh ? tickets.refreshFingerprint() : tickets.fingerprint())
+    const bank = await tickets.diagnosticFingerprint(refresh, props.account.id)
     if (!isCurrent()) return
     fingerprintCommit.value = bank.commit
     models.value = [...new Set(bank.models)]

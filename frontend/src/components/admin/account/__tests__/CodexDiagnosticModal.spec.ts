@@ -9,7 +9,7 @@ const { events, fingerprint, invalidation, diagnose, getById, harvest } = vi.hoi
   events: vi.fn(), fingerprint: vi.fn(), invalidation: vi.fn(), diagnose: vi.fn(), getById: vi.fn(), harvest: vi.fn()
 }))
 vi.mock('@/api/admin/codexTickets', () => ({
-  events, fingerprint, invalidation, diagnose, harvest, refreshFingerprint: vi.fn()
+  events, fingerprint, invalidation, diagnose, harvest, diagnosticFingerprint: fingerprint, refreshFingerprint: vi.fn()
 }))
 vi.mock('@/api/admin', () => ({ adminAPI: { accounts: { getById } } }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: ref('zh-CN'), t: (key: string, values: Record<string, string | number> = {}) => {
@@ -54,6 +54,20 @@ function deferred() {
 }
 
 describe('Codex diagnostic modal', () => {
+  it('loads the diagnostic catalog for the current account and drops unsupported selections', async () => {
+    fingerprint.mockResolvedValue({ commit: 'dubias-build', models: ['gpt-5.4'] })
+    const wrapper = mountModal()
+    await flushPromises()
+    expect(fingerprint).toHaveBeenCalledWith(false, 19)
+    const view = configure(wrapper, ['gpt-5.4', 'gpt-5.5'])
+    await view.loadModels()
+    expect(view.selectedModels).toEqual(['gpt-5.4'])
+    await wrapper.setProps({ account: { ...account, id: 20 } })
+    await flushPromises()
+    expect(fingerprint).toHaveBeenLastCalledWith(false, 20)
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     vi.resetAllMocks()
     fingerprint.mockResolvedValue({ commit: 'abc123', models: ['gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'gpt-4o'] })
@@ -257,7 +271,7 @@ describe('Codex diagnostic modal', () => {
     const wrapper = mountModal()
     await flushPromises()
     expect(wrapper.text()).not.toContain('Billing Key')
-    expect(wrapper.text()).toContain('使用当前账号自带凭据发起检测，无需计费 Key。')
+    expect(wrapper.text()).toContain('使用当前账号自带凭据，每个模型采集三份回答，无需计费 Key。')
     expect(wrapper.get('[data-action="start"]').attributes('disabled')).toBeDefined()
     const view = configure(wrapper, ['gpt-5.6-sol'])
     await nextTick()
