@@ -555,8 +555,13 @@ func TestCodexAutoDegradationCheckRunDueGatesOnEnabledAndEligibility(t *testing.
 		probe := fixedVerdict("normal")
 		svc := newCodexDegradationTestService(repo, probe, enabledDegradationSettings())
 		svc.now = func() time.Time { return base }
+		locks := &dashboardAggregationLeaderLockRecordingCache{delegate: &fakeLeaderLockCache{}}
+		svc.SetLeaderLock(locks, nil)
 
 		require.NoError(t, svc.RunDue(context.Background()))
+		require.NotEmpty(t, locks.acquireTTLs)
+		require.Greater(t, locks.acquireTTLs[0], codexAutoDegradationCheckRunTimeout, "another instance must not start probing during the batch")
+		require.Empty(t, locks.delegate.heldBy(locks.acquireKeys[0]))
 		require.Equal(t, 2, probe.callCount(), "OpenAI oauth + setup-token only")
 		require.NotContains(t, probe.probedIDs(), int64(2), "non-OpenAI account must not be probed")
 		require.Equal(t, 1, repo.listCallCount)

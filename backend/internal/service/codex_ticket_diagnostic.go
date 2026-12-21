@@ -3,9 +3,12 @@ package service
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 type codexTicketDiagnosticTargetKey struct{}
@@ -30,6 +33,32 @@ type CodexNativeDiagnostic struct {
 	Reason string
 }
 
+type codexDiagnosticRoundKey struct{}
+
+// A round is private to one sequential run, including retries. Never cache
+// account credentials or the selected proxy across diagnostic runs.
+type codexDiagnosticRound struct {
+	account             *Account
+	proxyURL            string
+	useWS               bool
+	conn                *openAIWSConn
+	sessionID, windowID string
+}
+
+func (s *OpenAIGatewayService) diagnosticProxy(ctx context.Context, account *Account, model string) (string, error) {
+	if account.ProxyID != nil {
+		if account.Proxy == nil || account.Proxy.ID != *account.ProxyID {
+			return "", ErrCodexTicketNoProxy
+		}
+		return account.Proxy.URL(), nil
+	}
+	proxyURL, _, err := s.chooseCodexTicketProxy(ctx, account.ID, model)
+	if errors.Is(err, ErrCodexTicketNoProxy) {
+		return "", nil // No binding or configured fallback pool. Keep direct access.
+	}
+	return proxyURL, err
+}
+
 // RunCodexNativeDiagnostic 用账号自己的凭据执行一次数字挑战请求。
 // challenge 必须由调用方先生成，保证请求正文与最终判定用同一次抽签。
 func (s *OpenAIGatewayService) RunCodexNativeDiagnostic(ctx context.Context, accountID int64, model string, challenge ModelTraceChallenge, timeout time.Duration) CodexNativeDiagnostic {
@@ -38,11 +67,26 @@ func (s *OpenAIGatewayService) RunCodexNativeDiagnostic(ctx context.Context, acc
 		result.Reason = "unavailable"
 		return result
 	}
-	account, err := s.accountRepo.GetByID(ctx, accountID)
-	if err != nil || account == nil {
-		result.Reason = "identity_resolution_failed"
-		return result
+	round, _ := ctx.Value(codexDiagnosticRoundKey{}).(*codexDiagnosticRound)
+	if round == nil {
+		round = &codexDiagnosticRound{}
+		defer round.closeWS()
 	}
+	if round.account == nil {
+		account, err := s.accountRepo.GetByID(ctx, accountID)
+		if err != nil || account == nil || !account.IsOpenAIOAuthLike() {
+			result.Reason = "identity_resolution_failed"
+			return result
+		}
+		proxyURL, err := s.diagnosticProxy(ctx, account, model)
+		if err != nil {
+			result.Reason = "proxy_unavailable"
+			return result
+		}
+		round.account, round.proxyURL = account, proxyURL
+		round.useWS = s.getOpenAIWSProtocolResolver().Resolve(account).Transport == OpenAIUpstreamTransportResponsesWebsocketV2
+	}
+	account := round.account
 	ctx = WithCodexTicketDiagnostic(ctx, accountID)
 	probeCtx, err := s.PrepareCodexProbeContext(ctx)
 	if err != nil {
@@ -52,7 +96,7 @@ func (s *OpenAIGatewayService) RunCodexNativeDiagnostic(ctx context.Context, acc
 		}
 		return result
 	}
-	if s.httpUpstream == nil {
+	if !round.useWS && s.httpUpstream == nil {
 		result.Reason = "upstream_unavailable"
 		return result
 	}
@@ -61,19 +105,29 @@ func (s *OpenAIGatewayService) RunCodexNativeDiagnostic(ctx context.Context, acc
 		result.Reason = "credentials"
 		return result
 	}
-	// 打票代理存在时与打票共用同一出口；没有配置代理时直连，探测不应该
-	// 因为"没开打票代理"而整体不可用。
-	proxyURL := ""
-	if selected, _, proxyErr := s.chooseCodexTicketProxy(probeCtx, accountID, model); proxyErr == nil {
-		proxyURL = selected
-	} else if !errors.Is(proxyErr, ErrCodexTicketNoProxy) {
-		result.Reason = "proxy_unavailable"
-		return result
-	}
 	if timeout <= 0 {
-		timeout = 120 * time.Second
+		timeout = CodexDiagnosticRoundTimeout
 	}
-	output, _, _, status, probeErr := s.fireOpenAICodexTicketProbe(probeCtx, account, token, model, proxyURL, challenge, timeout)
+	probeCtx, cancel := context.WithTimeout(probeCtx, timeout)
+	defer cancel()
+	send := func() (string, int, error) {
+		if err := probeCtx.Err(); err != nil {
+			return "", 0, err
+		}
+		if round.useWS {
+			return s.fireCodexDiagnosticWS(probeCtx, round, token, model, challenge)
+		}
+		output, _, _, status, err := s.fireOpenAICodexTicketProbe(probeCtx, account, token, model, round.proxyURL, challenge, timeout)
+		return output, status, err
+	}
+	output, status, probeErr := send()
+	// Replay the same challenge once, within the original deadline. Never
+	// count partial output from the disconnected attempt as another sample.
+	if retryableDiagnosticTransportError(status, probeErr) {
+		if probeErr = sleepWithContext(probeCtx, 200*time.Millisecond); probeErr == nil {
+			output, status, probeErr = send()
+		}
+	}
 	result.HTTPStatus = status
 	if probeErr != nil {
 		result.Reason = "request"
@@ -83,6 +137,9 @@ func (s *OpenAIGatewayService) RunCodexNativeDiagnostic(ctx context.Context, acc
 		if errors.Is(probeErr, ErrCodexProbeIdentity) {
 			result.Reason = "identity_resolution_failed"
 		}
+		if errors.Is(probeErr, context.Canceled) {
+			result.Reason = "cancelled"
+		}
 		if errors.Is(probeErr, context.DeadlineExceeded) {
 			result.Reason = "timeout"
 		}
@@ -91,7 +148,12 @@ func (s *OpenAIGatewayService) RunCodexNativeDiagnostic(ctx context.Context, acc
 		}
 		return result
 	}
-	if status != http.StatusOK {
+	// Report the successful upstream upgrade, not a synthetic HTTP 200.
+	successStatus := http.StatusOK
+	if round.useWS {
+		successStatus = http.StatusSwitchingProtocols
+	}
+	if status != successStatus {
 		result.Reason = "http_status"
 		return result
 	}
@@ -101,6 +163,19 @@ func (s *OpenAIGatewayService) RunCodexNativeDiagnostic(ctx context.Context, acc
 	}
 	result.Output = output
 	return result
+}
+
+func retryableDiagnosticTransportError(status int, err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || classifyUpstreamTransportError(err).Persistent {
+		return false
+	}
+	if status != 0 && status != http.StatusOK && status != http.StatusSwitchingProtocols {
+		return false
+	}
+	var networkErr net.Error
+	return errors.Is(err, errOpenAIWSConnClosed) || isOpenAIWSClientDisconnectError(err) ||
+		websocket.CloseStatus(err) == websocket.StatusServiceRestart ||
+		(errors.As(err, &networkErr) && networkErr.Timeout())
 }
 
 // CodexDiagnosticVerdict 是一次降智判定。

@@ -255,6 +255,10 @@ func (s *OpenAIGatewayService) PrepareCodexProbeContext(ctx context.Context) (co
 }
 
 func (s *OpenAIGatewayService) buildCodexProbeRequest(ctx context.Context, account *Account, model string, challenge ModelTraceChallenge) ([]byte, http.Header, error) {
+	return s.buildCodexProbeTurn(ctx, account, model, challenge, "", "")
+}
+
+func (s *OpenAIGatewayService) buildCodexProbeTurn(ctx context.Context, account *Account, model string, challenge ModelTraceChallenge, sessionID, windowID string) ([]byte, http.Header, error) {
 	ctx, err := s.PrepareCodexProbeContext(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -264,7 +268,7 @@ func (s *OpenAIGatewayService) buildCodexProbeRequest(ctx context.Context, accou
 		return nil, nil, ErrCodexProbeIdentity
 	}
 	installation := scopeCodexAccountIdentityValue(credential, 0, "installation", "codex-probe-v1")
-	identity, err := newCodexReplayIdentity(installation, "", "", time.Now())
+	identity, err := newCodexReplayIdentity(installation, sessionID, windowID, time.Now())
 	if err != nil {
 		return nil, nil, ErrCodexProbeIdentity
 	}

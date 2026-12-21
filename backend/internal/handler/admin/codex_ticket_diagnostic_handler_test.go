@@ -81,7 +81,7 @@ func TestCodexDiagnosticRunsThreeAccountNativeProbesPerModel(t *testing.T) {
 	require.Equal(t, http.StatusOK, writer.Code)
 	require.Equal(t, 6, probe.calls)
 	require.EqualValues(t, 41, probe.accountID)
-	require.Equal(t, 120*time.Second, probe.timeout)
+	require.Equal(t, 300*time.Second, probe.timeout)
 	for _, model := range []string{"gpt-5.4", "gpt-5.5"} {
 		require.Len(t, probe.challenges[model], 3)
 		counts := map[int]bool{}

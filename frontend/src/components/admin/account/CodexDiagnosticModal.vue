@@ -95,9 +95,9 @@
                 <div><dt class="text-gray-500 dark:text-dark-400">{{ text('probability') }}</dt><dd class="mt-1 text-gray-800 dark:text-dark-200">{{ entry.result.probability == null ? '—' : (entry.result.probability * 100).toFixed(1) + '%' }}</dd></div>
               </template>
               <div v-if="entry.result.upstream_model && entry.result.upstream_model !== entry.model"><dt class="text-gray-500 dark:text-dark-400">{{ text('upstreamModel') }}</dt><dd class="mt-1 break-all font-mono text-gray-800 dark:text-dark-200">{{ entry.result.upstream_model }}</dd></div>
-              <div v-if="entry.result.detector"><dt class="text-gray-500 dark:text-dark-400">Dubias</dt><dd class="mt-1 text-gray-800 dark:text-dark-200">{{ text('samples', { count: entry.result.used_outputs ?? 0 }) }}</dd></div>
+              <div v-if="entry.result.detector && (entry.result.used_outputs != null || entry.result.decision)"><dt class="text-gray-500 dark:text-dark-400">Dubias</dt><dd class="mt-1 text-gray-800 dark:text-dark-200">{{ text('samples', { count: entry.result.used_outputs ?? 0 }) }}</dd></div>
               <div v-if="entry.result.reason" class="sm:col-span-2"><dt class="text-gray-500 dark:text-dark-400">{{ text('reason') }}</dt><dd class="mt-1 whitespace-pre-wrap break-words text-gray-800 [overflow-wrap:anywhere] dark:text-dark-200">{{ entry.result.reason === 'template_invalid' ? text('templateInvalid') : entry.result.reason }}</dd></div>
-              <div v-if="entry.result.http_status" class="sm:col-span-2"><dt class="text-gray-500 dark:text-dark-400">{{ text('httpStatus') }}</dt><dd class="mt-1 break-all text-gray-800 dark:text-dark-200">HTTP {{ entry.result.http_status }}</dd></div>
+              <div v-if="entry.result.http_status" class="sm:col-span-2"><dt class="text-gray-500 dark:text-dark-400">{{ text('httpStatus') }}</dt><dd class="mt-1 break-all text-gray-800 dark:text-dark-200"><template v-if="entry.result.http_status === 101">WebSocket V2 · </template>HTTP {{ entry.result.http_status }}</dd></div>
               <div class="sm:col-span-2"><dt class="text-gray-500 dark:text-dark-400">{{ text('fingerprint') }}</dt><dd class="mt-1 break-all font-mono text-gray-800 dark:text-dark-200">{{ entry.result.fingerprint_version || diagnosticRun.fingerprintCommit || '—' }}</dd></div>
             </dl>
           </article>

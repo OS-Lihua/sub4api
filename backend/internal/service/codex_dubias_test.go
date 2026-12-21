@@ -147,6 +147,11 @@ func TestRunCodexDubiasDiagnosticFailuresNeverScoreAsDegraded(t *testing.T) {
 			} else {
 				require.Equal(t, "failed", v.Status)
 			}
+			if tc == "deadline" {
+				require.Equal(t, "timeout", v.Reason)
+			} else if tc == "cancelled" {
+				require.Equal(t, "cancelled", v.Reason)
+			}
 			require.Nil(t, v.Probability)
 			if tc != "scoring error" {
 				require.Zero(t, scorer.calls)

@@ -577,7 +577,7 @@ export default {
         codexAutoDegradationInterval: 'Check interval (minutes)',
         codexAutoDegradationBlock: 'Degradation block duration (minutes)',
         codexAutoDegradationModels: 'Models to check',
-        codexAutoDegradationModelsDesc: 'Choices come from the Dubias reference bank. Select at least one; each model requires three upstream requests. Each account only checks selected models in its own model list.',
+        codexAutoDegradationModelsDesc: 'Select at least one model from the Dubias reference bank. Each account checks only the selected models it supports. Each model uses account quota for three samples and up to one network retry per sample.',
         codexAutoDegradationModelsEmpty: 'No models available (fingerprint bank returned nothing)',
         codexTicketAllowWithoutTicket: 'Allow requests without tickets by default',
         codexTicketAllowWithoutTicketDesc: 'Enabled when unconfigured, so missing tickets do not block normal requests. Existing policies are preserved. Missing-ticket restrictions apply only when global harvesting is enabled and both the account and current model participate; explicit account policies take priority.',

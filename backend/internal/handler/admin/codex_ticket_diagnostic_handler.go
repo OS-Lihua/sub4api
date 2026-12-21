@@ -2,7 +2,6 @@ package admin
 
 import (
 	"context"
-	"time"
 
 	"github.com/MACOS-DO/sub4api/internal/pkg/response"
 	"github.com/MACOS-DO/sub4api/internal/service"
@@ -68,7 +67,7 @@ func (h *AccountHandler) diagnoseCodexModels(c *gin.Context) {
 		if c.Request.Context().Err() != nil {
 			break
 		}
-		verdict := service.RunCodexDubiasDiagnostic(c.Request.Context(), h.codexDiagnostic, bank, accountID, model, 120*time.Second)
+		verdict := service.RunCodexDubiasDiagnostic(c.Request.Context(), h.codexDiagnostic, bank, accountID, model, service.CodexDiagnosticRoundTimeout)
 		results = append(results, codexDiagnosticItem{Model: model, CodexDiagnosticVerdict: verdict})
 	}
 	response.Success(c, gin.H{"items": results, "canceled": c.Request.Context().Err() != nil})

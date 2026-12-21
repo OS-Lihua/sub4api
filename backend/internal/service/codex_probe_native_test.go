@@ -145,14 +145,15 @@ func TestRunCodexNativeDiagnosticEmptyResponseIncomplete(t *testing.T) {
 
 func TestRunCodexNativeDiagnosticTimeout(t *testing.T) {
 	calls := 0
-	upstream := &codexTicketFuncUpstream{do: func(*http.Request) (*http.Response, error) {
+	upstream := &codexTicketFuncUpstream{do: func(req *http.Request) (*http.Response, error) {
 		calls++
-		return nil, context.DeadlineExceeded
+		<-req.Context().Done()
+		return nil, req.Context().Err()
 	}}
 	svc, account, _ := challengeHarvestService(t, upstream)
 
 	result := svc.RunCodexNativeDiagnostic(context.Background(), account.ID, "gpt-6-astra",
-		ModelTraceChallenge{Prompt: "challenge", ExpectedCount: 4}, 2*time.Second)
+		ModelTraceChallenge{Prompt: "challenge", ExpectedCount: 4}, 25*time.Millisecond)
 
 	require.Equal(t, 1, calls)
 	require.Equal(t, "timeout", result.Reason)

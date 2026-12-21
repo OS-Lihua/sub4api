@@ -284,6 +284,24 @@ describe('Codex diagnostic modal', () => {
     wrapper.unmount()
   })
 
+  it('identifies a WS upgrade and leaves the sample count unknown when the round timed out before scoring', async () => {
+    diagnose.mockResolvedValueOnce({ items: [{ model: 'gpt-5.6-sol', status: 'normal', http_status: 101, detector: 'dubias', used_outputs: 3 }] })
+      .mockResolvedValueOnce({ items: [{ model: 'gpt-5.5', status: 'failed', reason: 'timeout', detector: 'dubias' }] })
+    const wrapper = mountModal()
+    await flushPromises()
+    await configure(wrapper).runDiagnostic()
+    await flushPromises()
+    const completed = wrapper.get('[data-model="gpt-5.6-sol"]')
+    await completed.get('button[aria-expanded]').trigger('click')
+    expect(completed.text()).toContain('WebSocket V2')
+    expect(completed.text()).toContain('有效回答 3 / 3')
+    const failed = wrapper.get('[data-model="gpt-5.5"]')
+    await failed.get('button[aria-expanded]').trigger('click')
+    expect(failed.text()).toContain('timeout')
+    expect(failed.text()).not.toContain('有效回答 0 / 3')
+    wrapper.unmount()
+  })
+
   it('renders probe failure reason with HTTP status and excludes ticket and request-policy UI', async () => {
     diagnose.mockResolvedValueOnce({ items: [{ model: 'gpt-5.6-sol', status: 'failed', reason: 'upstream_unavailable', http_status: 502 }] })
     const wrapper = mountModal()

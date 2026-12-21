@@ -101,7 +101,9 @@ export async function harvest(id: number, model: string): Promise<{ outcome: str
 }
 
 export async function diagnose(id: number, models: string[], signal?: AbortSignal): Promise<{ items: TicketDiagnostic[]; canceled: boolean }> {
-  const { data } = await apiClient.post(`${base(id)}/codex-ticket-diagnostic`, { models }, { timeout: Math.max(120000, models.length * 180000), signal })
+  // Each model runs sequentially. Allow one extra minute for setup and the response.
+  const timeout = models.length * 300_000 + 60_000
+  const { data } = await apiClient.post(`${base(id)}/codex-ticket-diagnostic`, { models }, { timeout, signal })
   return data
 }
 

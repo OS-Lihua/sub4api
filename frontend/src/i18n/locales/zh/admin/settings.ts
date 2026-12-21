@@ -570,7 +570,7 @@ export default {
         codexAutoDegradationInterval: '检测间隔（分钟）',
         codexAutoDegradationBlock: '降智封锁时长（分钟）',
         codexAutoDegradationModels: '检测模型',
-        codexAutoDegradationModelsDesc: '候选模型来自 Dubias 模型库，可多选，至少保留一个；每个模型需要三次上游请求；每个账号仅检测其模型列表支持的选中模型。',
+        codexAutoDegradationModelsDesc: '请从 Dubias 模型库中至少选择一个模型。每个账号只检测其支持的选中模型。每个模型采样 3 次，网络中断时每次最多重试 1 次，消耗账号额度。',
         codexAutoDegradationModelsEmpty: '暂无可选模型（指纹库未返回结果）',
         codexTicketAllowWithoutTicket: '默认允许无票请求',
         codexTicketAllowWithoutTicketDesc: '未配置时默认开启，缺票不会阻断正常请求；已有全局和账号策略会保留。无票限制仅在全局打票开启且账号及当前模型均参与打票时生效，账号单独设置优先生效。',

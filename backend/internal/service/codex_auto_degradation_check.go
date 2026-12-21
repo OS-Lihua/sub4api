@@ -32,16 +32,12 @@ const (
 	codexAutoDegradationCheckDefaultBlockMinutes    = 30
 	// 运行器扫描周期：以分钟粒度发现到期账号，具体间隔由设置决定。
 	codexAutoDegradationCheckCycleInterval = time.Minute
-	// 单轮最多处理的账号数：探测是账号原生的三次 Dubias 请求，
-	// 顺序执行且每发有独立超时，必须限制单轮工作量。
-	codexAutoDegradationCheckMaxPerRun = 8
-	// 每个模型整轮采样及评分的超时，与手动检测一致（120s）。
-	codexAutoDegradationCheckProbeTimeout = 120 * time.Second
-	// 单轮运行上下文上限：maxPerRun × probeTimeout 之外再留余量，
-	// Stop() 取消父上下文时同样立刻生效，绝不泄漏 goroutine。
-	codexAutoDegradationCheckRunTimeout    = 20 * time.Minute
+	// 每批最多 8 个账号，为每个账号预留一轮模型检测时间，另留调度余量。
+	codexAutoDegradationCheckMaxPerRun     = 8
+	codexAutoDegradationCheckRunTimeout    = codexAutoDegradationCheckMaxPerRun*CodexDiagnosticRoundTimeout + 4*time.Minute
 	codexAutoDegradationCheckLeaderLockKey = "codex:auto_degradation:check:leader"
-	codexAutoDegradationCheckLeaderLockTTL = 2 * time.Minute
+	// Redis 锁不自动续期。正常结束时立即释放，异常退出时由 TTL 兜底。
+	codexAutoDegradationCheckLeaderLockTTL = codexAutoDegradationCheckRunTimeout + time.Minute
 
 	codexAutoDegradationStatusNormal    = "normal"
 	codexAutoDegradationStatusDegraded  = "degraded"
@@ -333,7 +329,7 @@ func ProvideCodexAutoDegradationCheckService(
 	lockCache LeaderLockCache,
 	db *sql.DB,
 ) *CodexAutoDegradationCheckService {
-	probe := &codexAutoDegradationGatewayProbe{gateway: gateway, timeout: codexAutoDegradationCheckProbeTimeout}
+	probe := &codexAutoDegradationGatewayProbe{gateway: gateway, timeout: CodexDiagnosticRoundTimeout}
 	svc := NewCodexAutoDegradationCheckService(accountRepo, settingService, rateLimitService, probe)
 	svc.SetLeaderLock(lockCache, db)
 	svc.Start()
@@ -403,6 +399,8 @@ func (s *CodexAutoDegradationCheckService) RunDue(ctx context.Context) error {
 	if !settings.Enabled {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, codexAutoDegradationCheckRunTimeout)
+	defer cancel()
 	runRelease, acquired, lockErr := s.tryAcquireLeaderLock(ctx, codexAutoDegradationCheckLeaderLockKey)
 	if lockErr != nil {
 		return fmt.Errorf("acquire codex auto degradation check leader lock: %w", lockErr)
@@ -460,13 +458,11 @@ func (s *CodexAutoDegradationCheckService) RunDue(ctx context.Context) error {
 		due = due[:codexAutoDegradationCheckMaxPerRun]
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, codexAutoDegradationCheckRunTimeout)
-	defer cancel()
 	for i := range due {
-		if runCtx.Err() != nil {
+		if ctx.Err() != nil {
 			break
 		}
-		if err := s.runAccountCheck(runCtx, due[i].ID, settings); err != nil {
+		if err := s.runAccountCheck(ctx, due[i].ID, settings); err != nil {
 			logger.LegacyPrintf("service.codex_auto_degradation_check", "account_check_failed: account_id=%d err=%v", due[i].ID, err)
 		}
 	}

@@ -18,7 +18,11 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const codexDubiasMinProbability = 0.9
+const (
+	// CodexDiagnosticRoundTimeout covers all three challenges and scoring for one model.
+	CodexDiagnosticRoundTimeout = 300 * time.Second
+	codexDubiasMinProbability   = 0.9
+)
 
 // CodexDiagnosticScorer is implemented by the official Dubias Go SDK.
 type CodexDiagnosticScorer interface {
@@ -300,12 +304,23 @@ func codexDiagnosticAccountBank(bank *CodexDiagnosticBank, account *Account, raw
 	return &filtered, nil
 }
 
+func diagnosticFailureReason(ctx context.Context, fallback string) string {
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		return "timeout"
+	case context.Canceled:
+		return "cancelled"
+	default:
+		return fallback
+	}
+}
+
 // RunCodexDubiasDiagnostic uses the existing account-native transport for three
 // independently generated SDK challenges. Sampling is sequential to respect
 // account concurrency, with a deadline for the whole round, including loading.
 func RunCodexDubiasDiagnostic(ctx context.Context, probe CodexNativeDiagnosticProbe, bank *CodexDiagnosticBank, accountID int64, model string, timeout time.Duration) CodexDiagnosticVerdict {
 	if timeout <= 0 {
-		timeout = 120 * time.Second
+		timeout = CodexDiagnosticRoundTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -313,7 +328,7 @@ func RunCodexDubiasDiagnostic(ctx context.Context, probe CodexNativeDiagnosticPr
 		var err error
 		bank, err = LoadCodexDiagnosticBank(ctx, false)
 		if err != nil {
-			return CodexDiagnosticVerdict{Status: "failed", Reason: "detector_unavailable"}
+			return CodexDiagnosticVerdict{Status: "failed", Reason: diagnosticFailureReason(ctx, "detector_unavailable")}
 		}
 	}
 	verdict := CodexDiagnosticVerdict{Status: "failed", Detector: "dubias", FingerprintVersion: bank.Version}
@@ -325,7 +340,7 @@ func RunCodexDubiasDiagnostic(ctx context.Context, probe CodexNativeDiagnosticPr
 		var err error
 		bank, err = probe.CodexDiagnosticBankForAccount(ctx, accountID, bank)
 		if err != nil {
-			verdict.Reason = "account_models_unavailable"
+			verdict.Reason = diagnosticFailureReason(ctx, "account_models_unavailable")
 			return verdict
 		}
 	}
@@ -343,15 +358,23 @@ func RunCodexDubiasDiagnostic(ctx context.Context, probe CodexNativeDiagnosticPr
 		verdict.Reason = "challenge_generation_failed"
 		return verdict
 	}
+	// The native transport is scoped to this model's three sequential challenges.
+	round := &codexDiagnosticRound{}
+	defer round.closeWS()
+	ctx = context.WithValue(ctx, codexDiagnosticRoundKey{}, round)
 	outputs := make([]lmfpd.Output, 0, len(challenges))
 	failureReason := ""
 	for _, challenge := range challenges {
 		if ctx.Err() != nil {
-			verdict.Reason = "cancelled"
+			verdict.Reason = diagnosticFailureReason(ctx, "")
 			return verdict
 		}
 		result := probe.RunCodexNativeDiagnostic(ctx, accountID, upstreamModel, ModelTraceChallenge{Prompt: challenge.Prompt, ExpectedCount: challenge.ExpectedCount}, timeout)
 		verdict.HTTPStatus = result.HTTPStatus
+		if ctx.Err() != nil {
+			verdict.Reason = diagnosticFailureReason(ctx, "")
+			return verdict
+		}
 		if result.Reason != "" {
 			failureReason = result.Reason
 			switch result.Reason {
@@ -364,17 +387,9 @@ func RunCodexDubiasDiagnostic(ctx context.Context, probe CodexNativeDiagnosticPr
 		}
 		outputs = append(outputs, lmfpd.Output{Text: result.Output, ExpectedCount: challenge.ExpectedCount})
 	}
-	if ctx.Err() != nil {
-		verdict.Reason = "cancelled"
-		return verdict
-	}
 	analysis, err := bank.Scorer.Analyze(outputs, false)
-	if ctx.Err() != nil {
-		verdict.Reason = "cancelled"
-		return verdict
-	}
-	if err != nil {
-		verdict.Reason = "scoring_failed"
+	if err != nil || ctx.Err() != nil {
+		verdict.Reason = diagnosticFailureReason(ctx, "scoring_failed")
 		return verdict
 	}
 	reference := upstreamModel
