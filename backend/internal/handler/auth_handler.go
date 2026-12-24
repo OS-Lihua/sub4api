@@ -34,6 +34,9 @@ type AuthHandler struct {
 
 // NewAuthHandler creates a new AuthHandler
 func NewAuthHandler(cfg *config.Config, authService *service.AuthService, userService *service.UserService, settingService *service.SettingService, promoService *service.PromoService, redeemService *service.RedeemService, totpService *service.TotpService, userAttributeService *service.UserAttributeService) *AuthHandler {
+	if cfg != nil && cfg.OIDC.FeishuAutoSignup {
+		slog.Info("Feishu open_id auto-signup enabled for eligible OIDC logins")
+	}
 	return &AuthHandler{
 		cfg:                  cfg,
 		authService:          authService,

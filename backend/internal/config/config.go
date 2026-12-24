@@ -340,6 +340,7 @@ type WeChatConnectConfig struct {
 }
 
 type OIDCConnectConfig struct {
+	FeishuAutoSignup        bool   `mapstructure:"feishu_auto_signup"`
 	Enabled                 bool   `mapstructure:"enabled"`
 	ProviderName            string `mapstructure:"provider_name"` // 显示名: "Keycloak" 等
 	ClientID                string `mapstructure:"client_id"`
@@ -2193,6 +2194,7 @@ func setDefaults() {
 
 	// Generic OIDC OAuth 登录
 	viper.SetDefault("oidc_connect.enabled", false)
+	viper.SetDefault("oidc_connect.feishu_auto_signup", false)
 	viper.SetDefault("oidc_connect.provider_name", "OIDC")
 	viper.SetDefault("oidc_connect.client_id", "")
 	viper.SetDefault("oidc_connect.client_secret", "")

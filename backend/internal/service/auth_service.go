@@ -897,13 +897,22 @@ func (s *AuthService) assignSubscriptions(ctx context.Context, userID int64, ite
 }
 
 func (s *AuthService) resolveSignupGrantPlan(ctx context.Context, signupSource string) signupGrantPlan {
+	plan, err := s.loadSignupGrantPlan(ctx, signupSource)
+	if err != nil {
+		logger.LegacyPrintf("service.auth", "[Auth] Failed to load auth source signup defaults for %s: %v", signupSource, err)
+	}
+	return plan
+}
+
+// Callers that must grant subscriptions atomically can reject a partial plan.
+func (s *AuthService) loadSignupGrantPlan(ctx context.Context, signupSource string) (signupGrantPlan, error) {
 	plan := signupGrantPlan{}
 	if s != nil && s.cfg != nil {
 		plan.Balance = s.cfg.Default.UserBalance
 		plan.Concurrency = s.cfg.Default.UserConcurrency
 	}
 	if s == nil || s.settingService == nil {
-		return plan
+		return plan, nil
 	}
 
 	plan.Balance = s.settingService.GetDefaultBalance(ctx)
@@ -921,11 +930,10 @@ func (s *AuthService) resolveSignupGrantPlan(ctx context.Context, signupSource s
 
 	resolved, enabled, err := s.settingService.ResolveAuthSourceGrantSettings(ctx, signupSource, false)
 	if err != nil {
-		logger.LegacyPrintf("service.auth", "[Auth] Failed to load auth source signup defaults for %s: %v", signupSource, err)
-		return plan
+		return plan, err
 	}
 	if !enabled {
-		return plan // plan.PlatformQuotas 已含全局层
+		return plan, nil // plan.PlatformQuotas 已含全局层
 	}
 
 	plan.Balance = resolved.Balance
@@ -943,7 +951,7 @@ func (s *AuthService) resolveSignupGrantPlan(ctx context.Context, signupSource s
 	}
 	// ==============================================================================
 
-	return plan
+	return plan, nil
 }
 
 func authSourceSignupSettings(defaults *AuthSourceDefaultSettings, signupSource string) (ProviderDefaultGrantSettings, bool) {

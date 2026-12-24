@@ -3103,7 +3103,18 @@ type oauthPendingFlowUserRepoOptions struct {
 }
 
 func (r *oauthPendingFlowUserRepo) Create(ctx context.Context, user *service.User) error {
-	entity, err := r.client.User.Create().
+	client := r.client
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		client = tx.Client()
+	}
+	exists, err := client.User.Query().Where(dbuser.EmailEqualFold(user.Email)).Exist(ctx)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return service.ErrEmailExists
+	}
+	entity, err := client.User.Create().
 		SetEmail(user.Email).
 		SetUsername(user.Username).
 		SetNotes(user.Notes).

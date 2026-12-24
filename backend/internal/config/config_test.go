@@ -775,6 +775,16 @@ func TestLoadDefaultOIDCSecurityDefaults(t *testing.T) {
 	require.True(t, cfg.OIDC.ValidateIDToken)
 	require.False(t, cfg.OIDC.UsePKCEExplicit)
 	require.False(t, cfg.OIDC.ValidateIDTokenExplicit)
+	require.False(t, cfg.OIDC.FeishuAutoSignup)
+}
+
+func TestLoadFeishuAutoSignupFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("OIDC_CONNECT_FEISHU_AUTO_SIGNUP", "true")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.True(t, cfg.OIDC.FeishuAutoSignup)
+	require.False(t, cfg.OIDC.Enabled)
 }
 
 func TestLoadExplicitOIDCSecurityDefaultsFromEnvMarksFlagsExplicit(t *testing.T) {

@@ -86,6 +86,7 @@ type oidcIDTokenClaims struct {
 }
 
 type oidcUserInfoClaims struct {
+	OpenID        string
 	Email         string
 	Username      string
 	Subject       string
@@ -319,6 +320,15 @@ func (h *AuthHandler) OIDCOAuthCallback(c *gin.Context) {
 		return
 	}
 
+	h.finishOIDCOAuthCallback(c, cfg, idClaims, userInfoClaims, frontendCallback, redirectTo, browserSessionKey, intent)
+}
+
+// finishOIDCOAuthCallback resolves the provider claims after the state, token
+// exchange and any required ID-token validation have succeeded.
+func (h *AuthHandler) finishOIDCOAuthCallback(c *gin.Context, cfg config.OIDCConnectConfig,
+	idClaims *oidcIDTokenClaims, userInfoClaims *oidcUserInfoClaims,
+	frontendCallback, redirectTo, browserSessionKey, intent string,
+) {
 	subject := ""
 	if idClaims != nil {
 		subject = strings.TrimSpace(idClaims.Subject)
@@ -351,12 +361,11 @@ func (h *AuthHandler) OIDCOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	identityKey := oidcIdentityKey(issuer, subject)
 	compatEmail := strings.TrimSpace(userInfoClaims.Email)
 	if compatEmail == "" && idClaims != nil {
 		compatEmail = strings.TrimSpace(idClaims.Email)
 	}
-	email := oidcSyntheticEmailFromIdentityKey(identityKey)
+	email := service.OIDCSubjectEmail(issuer, subject)
 	username := firstNonEmpty(
 		userInfoClaims.Username,
 		func() string {
@@ -426,12 +435,12 @@ func (h *AuthHandler) OIDCOAuthCallback(c *gin.Context) {
 		redirectOAuthError(c, frontendCallback, "session_error", infraerrors.Reason(err), infraerrors.Message(err))
 		return
 	}
-	if existingIdentityUser != nil {
+	finishLogin := func(userID int64, userEmail string) {
 		if err := h.createOAuthPendingSession(c, oauthPendingSessionPayload{
 			Intent:                 oauthIntentLogin,
 			Identity:               identityRef,
-			TargetUserID:           &existingIdentityUser.ID,
-			ResolvedEmail:          existingIdentityUser.Email,
+			TargetUserID:           &userID,
+			ResolvedEmail:          userEmail,
 			RedirectTo:             redirectTo,
 			BrowserSessionKey:      browserSessionKey,
 			UpstreamIdentityClaims: upstreamClaims,
@@ -443,6 +452,9 @@ func (h *AuthHandler) OIDCOAuthCallback(c *gin.Context) {
 			return
 		}
 		redirectToFrontendCallback(c, frontendCallback)
+	}
+	if existingIdentityUser != nil {
+		finishLogin(existingIdentityUser.ID, existingIdentityUser.Email)
 		return
 	}
 
@@ -455,6 +467,26 @@ func (h *AuthHandler) OIDCOAuthCallback(c *gin.Context) {
 	if cfg.RequireEmailVerified {
 		if emailVerified == nil || !*emailVerified {
 			redirectOAuthError(c, frontendCallback, "email_not_verified", "email is not verified", "")
+			return
+		}
+	}
+
+	// Never infer ownership from an email or an alternative userinfo claim.
+	// A matching local email stays on the explicit binding path.
+	if compatEmailUser == nil && canAutoRegisterFeishu(cfg, issuer, subject, userInfoClaims) {
+		ctx := c.Request.Context()
+		if err := h.ensureBackendModeAllowsNewUserLogin(ctx); err != nil {
+			redirectOAuthError(c, frontendCallback, "login_blocked", infraerrors.Reason(err), infraerrors.Message(err))
+			return
+		}
+		user, err := h.authService.TryRegisterFeishuSubject(ctx, subject, normalizeAdoptedOAuthDisplayName(username), upstreamClaims, readOAuthPromoCode(c))
+		if err != nil {
+			log.Printf("[OIDC OAuth] Feishu signup failed: %s", infraerrors.Reason(err))
+			redirectOAuthError(c, frontendCallback, "signup_failed", infraerrors.Reason(err), infraerrors.Message(err))
+			return
+		}
+		if user != nil {
+			finishLogin(user.ID, user.Email)
 			return
 		}
 	}
@@ -513,6 +545,17 @@ func (h *AuthHandler) OIDCOAuthCallback(c *gin.Context) {
 		return
 	}
 	redirectToFrontendCallback(c, frontendCallback)
+}
+
+// Only the explicit open_id from the configured Feishu API qualifies.
+// Other providers and the generic subject fallbacks retain their normal flow.
+func canAutoRegisterFeishu(cfg config.OIDCConnectConfig, issuer, subject string, userInfoClaims *oidcUserInfoClaims) bool {
+	return cfg.FeishuAutoSignup && !cfg.RequireEmailVerified &&
+		issuer == service.FeishuOIDCIssuer && cfg.IssuerURL == service.FeishuOIDCIssuer &&
+		cfg.AuthorizeURL == service.FeishuOIDCIssuer+"/suite/passport/oauth/authorize" &&
+		cfg.TokenURL == service.FeishuOIDCIssuer+"/suite/passport/oauth/token" &&
+		cfg.UserInfoURL == service.FeishuOIDCIssuer+"/suite/passport/oauth/userinfo" &&
+		cfg.UserInfoIDPath == "open_id" && subject != "" && userInfoClaims.OpenID == subject
 }
 
 func (h *AuthHandler) findOIDCCompatEmailUser(ctx context.Context, email string) (*dbent.User, error) {
@@ -875,6 +918,11 @@ func oidcFetchUserInfo(
 
 func oidcParseUserInfo(body string, cfg config.OIDCConnectConfig) *oidcUserInfoClaims {
 	claims := &oidcUserInfoClaims{}
+	if cfg.FeishuAutoSignup {
+		if id := gjson.Get(body, "open_id"); id.Type == gjson.String {
+			claims.OpenID = strings.TrimSpace(id.Str)
+		}
+	}
 	claims.Email = firstNonEmpty(
 		getGJSON(body, cfg.UserInfoEmailPath),
 		getGJSON(body, "email"),
@@ -1172,21 +1220,6 @@ func containsString(values []string, target string) bool {
 		}
 	}
 	return false
-}
-
-func oidcIdentityKey(issuer, subject string) string {
-	issuer = strings.TrimSpace(strings.ToLower(issuer))
-	subject = strings.TrimSpace(subject)
-	return issuer + "\x1f" + subject
-}
-
-func oidcSyntheticEmailFromIdentityKey(identityKey string) string {
-	identityKey = strings.TrimSpace(identityKey)
-	if identityKey == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(identityKey))
-	return "oidc-" + hex.EncodeToString(sum[:16]) + service.OIDCConnectSyntheticEmailDomain
 }
 
 func oidcFallbackUsername(subject string) string {

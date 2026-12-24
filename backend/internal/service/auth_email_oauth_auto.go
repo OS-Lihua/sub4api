@@ -166,29 +166,10 @@ func (s *AuthService) createEmailOAuthUser(ctx context.Context, email, username,
 		return nil, err
 	}
 
-	randomPassword, err := randomHexString(32)
-	if err != nil {
-		return nil, ErrServiceUnavailable
-	}
-	hashedPassword, err := s.HashPassword(randomPassword)
-	if err != nil {
-		return nil, fmt.Errorf("hash password: %w", err)
-	}
 	grantPlan := s.resolveSignupGrantPlan(ctx, providerType)
-	var defaultRPMLimit int
-	if s.settingService != nil {
-		defaultRPMLimit = s.settingService.GetDefaultUserRPMLimit(ctx)
-	}
-	user := &User{
-		Email:        email,
-		Username:     strings.TrimSpace(username),
-		PasswordHash: hashedPassword,
-		Role:         RoleUser,
-		Balance:      grantPlan.Balance,
-		Concurrency:  grantPlan.Concurrency,
-		RPMLimit:     defaultRPMLimit,
-		Status:       StatusActive,
-		SignupSource: providerType,
+	user, err := s.newEmailOAuthUser(ctx, email, username, providerType, grantPlan)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.userRepo.Create(ctx, user); err != nil {
 		if errors.Is(err, ErrEmailExists) {
@@ -212,6 +193,32 @@ func (s *AuthService) createEmailOAuthUser(ctx context.Context, email, username,
 		}
 	}
 	return user, nil
+}
+
+func (s *AuthService) newEmailOAuthUser(ctx context.Context, email, username, providerType string, grantPlan signupGrantPlan) (*User, error) {
+	randomPassword, err := randomHexString(32)
+	if err != nil {
+		return nil, ErrServiceUnavailable
+	}
+	hashedPassword, err := s.HashPassword(randomPassword)
+	if err != nil {
+		return nil, fmt.Errorf("hash password: %w", err)
+	}
+	var defaultRPMLimit int
+	if s.settingService != nil {
+		defaultRPMLimit = s.settingService.GetDefaultUserRPMLimit(ctx)
+	}
+	return &User{
+		Email:        email,
+		Username:     strings.TrimSpace(username),
+		PasswordHash: hashedPassword,
+		Role:         RoleUser,
+		Balance:      grantPlan.Balance,
+		Concurrency:  grantPlan.Concurrency,
+		RPMLimit:     defaultRPMLimit,
+		Status:       StatusActive,
+		SignupSource: providerType,
+	}, nil
 }
 
 func (s *AuthService) findEmailOAuthIdentityOwner(ctx context.Context, providerType, providerKey, providerSubject string) (*User, error) {

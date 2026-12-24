@@ -28,13 +28,10 @@ import (
 )
 
 func TestOIDCSyntheticEmailStableAndDistinct(t *testing.T) {
-	k1 := oidcIdentityKey("https://issuer.example.com", "subject-a")
-	k2 := oidcIdentityKey("https://issuer.example.com", "subject-b")
-
-	e1 := oidcSyntheticEmailFromIdentityKey(k1)
-	e1Again := oidcSyntheticEmailFromIdentityKey(k1)
-	e2 := oidcSyntheticEmailFromIdentityKey(k2)
-
+	e1 := service.OIDCSubjectEmail("https://issuer.example.com", "subject-a")
+	e1Again := service.OIDCSubjectEmail("https://ISSUER.example.com ", " subject-a")
+	e2 := service.OIDCSubjectEmail("https://issuer.example.com", "subject-b")
+	require.Equal(t, "oidc-34d606457e04cb50ff67754b9af74e9c@oidc-connect.invalid", service.OIDCSubjectEmail("https://passport.feishu.cn", "ou_test"))
 	require.Equal(t, e1, e1Again)
 	require.NotEqual(t, e1, e2)
 	require.Contains(t, e1, "@oidc-connect.invalid")
@@ -286,7 +283,7 @@ func TestOIDCOAuthCallbackCreatesLoginPendingSessionForExistingIdentityUser(t *t
 
 	ctx := context.Background()
 	existingUser, err := client.User.Create().
-		SetEmail(oidcSyntheticEmailFromIdentityKey(oidcIdentityKey(cfg.IssuerURL, "oidc-subject-login"))).
+		SetEmail(service.OIDCSubjectEmail(cfg.IssuerURL, "oidc-subject-login")).
 		SetUsername("legacy-user").
 		SetPasswordHash("hash").
 		SetRole(service.RoleUser).
@@ -354,7 +351,7 @@ func TestOIDCOAuthCallbackRejectsDisabledExistingIdentityUser(t *testing.T) {
 
 	ctx := context.Background()
 	existingUser, err := client.User.Create().
-		SetEmail(oidcSyntheticEmailFromIdentityKey(oidcIdentityKey(cfg.IssuerURL, "oidc-disabled-subject"))).
+		SetEmail(service.OIDCSubjectEmail(cfg.IssuerURL, "oidc-disabled-subject")).
 		SetUsername("disabled-user").
 		SetPasswordHash("hash").
 		SetRole(service.RoleUser).

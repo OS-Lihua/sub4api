@@ -1012,6 +1012,9 @@ linuxdo_connect:
 # =============================================================================
 oidc_connect:
   enabled: false
+  # 飞书专用。用 passport.feishu.cn 返回的 open_id 自动建号并发放 OIDC 注册权益。
+  # 仅在开放注册且不要求邮箱、邀请码或邮箱域名限制时生效。已匹配本地邮箱时仍需显式绑定。
+  feishu_auto_signup: false
   provider_name: "OIDC"
   client_id: ""
   client_secret: ""
