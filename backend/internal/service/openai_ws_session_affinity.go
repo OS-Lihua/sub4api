@@ -280,18 +280,20 @@ func (s *openAIWSSessionAffinityStore) prepare(lease *openAIWSConnLease, identit
 	return payload, pending, false
 }
 
+func isOpenAIWSSuccessfulResponse(eventType string, response gjson.Result) bool {
+	if (eventType != "response.completed" && eventType != "response.done") || !response.IsObject() {
+		return false
+	}
+	status := response.Get("status").String()
+	return (status == "" || status == "completed") && response.Get("error").Type == gjson.Null
+}
+
 func openAIWSSessionCompletedOutput(message []byte, eventType string) ([]json.RawMessage, bool) {
-	if eventType != "response.completed" && eventType != "response.done" {
+	response := gjson.GetBytes(message, "response")
+	if !isOpenAIWSSuccessfulResponse(eventType, response) {
 		return nil, false
 	}
-	status := gjson.GetBytes(message, "response.status").String()
-	if status != "" && status != "completed" {
-		return nil, false
-	}
-	if responseError := gjson.GetBytes(message, "response.error"); responseError.Exists() && responseError.Type != gjson.Null {
-		return nil, false
-	}
-	output := gjson.GetBytes(message, "response.output")
+	output := response.Get("output")
 	if !output.IsArray() {
 		return nil, false
 	}

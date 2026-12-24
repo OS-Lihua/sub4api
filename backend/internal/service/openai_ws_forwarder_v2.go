@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MACOS-DO/sub4api/internal/pkg/apicompat"
 	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
 	"github.com/MACOS-DO/sub4api/internal/util/responseheaders"
 	"github.com/coder/websocket"
@@ -428,6 +429,8 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 
 	usage := &OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
+	doneItems := newResponsesStreamOutputItems()
+	outputDeltas := apicompat.NewBufferedResponseAccumulator()
 	var firstTokenMs *int
 	responseID := ""
 	var finalResponse []byte
@@ -734,7 +737,21 @@ readLoop:
 			)
 		}
 
-		if isTerminalEvent {
+		// OAuth can send the entire answer in output_item.done events and
+		// leave response.output empty. Rebuild before binding the session or
+		// rewriting client-facing fields, for both JSON and SSE clients.
+		switch {
+		case eventType == "response.output_item.done":
+			doneItems.Observe(message)
+		case !doneItems.HasItems() && responsesStreamEventMayContributeToOutput(eventType):
+			var event apicompat.ResponsesStreamEvent
+			if err := json.Unmarshal(message, &event); err == nil {
+				outputDeltas.ProcessEvent(&event)
+			}
+		case isTerminalEvent:
+			if (doneItems.HasItems() || outputDeltas.HasContent()) && isOpenAIWSSuccessfulResponse(eventType, responseField) {
+				message, _ = normalizeResponsesStreamingTerminalOutput(message, outputDeltas, doneItems, nil)
+			}
 			completedOutput, completedOutputKnown = openAIWSSessionCompletedOutput(message, eventType)
 		}
 		if !clientDisconnected {
@@ -888,10 +905,10 @@ readLoop:
 				flushBufferedStreamEvents(eventType)
 				emitStreamMessage(message, isTerminalEvent)
 			}
-		} else {
-			if responseField.Exists() && responseField.Type == gjson.JSON {
-				finalResponse = []byte(responseField.Raw)
-			}
+		} else if responseField.Type == gjson.JSON {
+			// responseField points at the original frame, before output repair
+			// and client-facing model and tool name restoration.
+			finalResponse = []byte(gjson.GetBytes(message, "response").Raw)
 		}
 
 		if isTerminalEvent {
