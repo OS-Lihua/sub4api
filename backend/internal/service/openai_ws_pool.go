@@ -18,7 +18,8 @@ import (
 )
 
 const (
-	openAIWSConnMaxAge          = 60 * time.Minute
+	// OpenAI Responses WebSocket 硬限制为单连接 60 分钟，提前 5 分钟轮换以预留安全余量。
+	openAIWSConnMaxAge          = 55 * time.Minute
 	openAIWSConnHealthCheckIdle = 90 * time.Second
 	// 仅对没有常驻读循环的连接实现生效：这类连接空闲时无人应答上游 ping，须在
 	// 上游保活窗口到期前回收。coder/websocket 连接由池常驻读循环应答 ping，不受此阈值约束。
@@ -161,6 +162,13 @@ func (l *openAIWSConnLease) AgeBefore() time.Duration {
 		return 0
 	}
 	return l.ageBefore
+}
+
+func (l *openAIWSConnLease) Age(now time.Time) time.Duration {
+	if l == nil || l.conn == nil {
+		return 0
+	}
+	return l.conn.age(now)
 }
 
 func (l *openAIWSConnLease) UpstreamPingCount() int64 {
@@ -1175,6 +1183,10 @@ retryAcquire:
 	// Preserve other live contexts even when falling back from a busy preference.
 	preferUnusedSlot := req.PreserveSessionAffinity
 
+	if allowReuse && !forcePreferredConn {
+		p.cleanupExpiredIdleConnsLocked(ap, now, &evicted)
+	}
+
 	if allowReuse {
 		if forcePreferredConn {
 			if preferredConnID == "" {
@@ -1514,6 +1526,13 @@ acquireAtCapacity:
 		}
 		return nil, waitErr
 	}
+	if p.evictConnIfExpired(accountID, target, time.Now()) {
+		target.release()
+		if retry < 1 {
+			return p.acquire(ctx, req, retry+1, queueWait)
+		}
+		return nil, errOpenAIWSConnClosed
+	}
 	if p.shouldHealthCheckConn(target) {
 		if err := target.pingWithTimeout(openAIWSConnHealthCheckTO); err != nil {
 			target.release()
@@ -1690,7 +1709,7 @@ func (p *openAIWSConnPool) cleanupAccountLocked(ap *openAIWSAccountPool, now tim
 			p.metrics.scaleDownTotal.Add(1)
 			continue
 		}
-		if maxAge > 0 && !conn.isLeased() && conn.age(now) > maxAge {
+		if maxAge > 0 && !conn.isLeased() && conn.age(now) >= maxAge {
 			delete(ap.conns, id)
 			if len(ap.pinnedConns) > 0 {
 				delete(ap.pinnedConns, id)
@@ -2277,8 +2296,59 @@ func (p *openAIWSConnPool) maxIdlePerAccount() int {
 	return 4
 }
 
+func (p *openAIWSConnPool) cleanupExpiredIdleConnsLocked(ap *openAIWSAccountPool, now time.Time, evicted *[]*openAIWSConn) {
+	if ap == nil || p == nil || p.maxConnAge() <= 0 {
+		return
+	}
+	changed := false
+	for id, conn := range ap.conns {
+		if conn == nil || conn.isLeased() || p.isConnPinnedLocked(ap, id) || !p.isConnExpired(conn, now) {
+			continue
+		}
+		delete(ap.conns, id)
+		if len(ap.pinnedConns) > 0 {
+			delete(ap.pinnedConns, id)
+		}
+		*evicted = append(*evicted, conn)
+		changed = true
+	}
+	if changed {
+		ap.signalChangedLocked()
+	}
+}
+
+func (p *openAIWSConnPool) evictConnIfExpired(accountID int64, conn *openAIWSConn, now time.Time) bool {
+	if p == nil || accountID <= 0 || conn == nil || !p.isConnExpired(conn, now) {
+		return false
+	}
+	evicted := false
+	ap, ok := p.getAccountPool(accountID)
+	if ok && ap != nil {
+		ap.mu.Lock()
+		if current, exists := ap.conns[conn.id]; exists && current == conn && !p.isConnPinnedLocked(ap, conn.id) {
+			delete(ap.conns, conn.id)
+			ap.signalChangedLocked()
+			evicted = true
+		}
+		ap.mu.Unlock()
+	}
+	if evicted {
+		p.sessionAffinities.forget(conn)
+		conn.close()
+	}
+	return evicted
+}
+
 func (p *openAIWSConnPool) maxConnAge() time.Duration {
 	return openAIWSConnMaxAge
+}
+
+func (p *openAIWSConnPool) isConnExpired(conn *openAIWSConn, now time.Time) bool {
+	if p == nil || conn == nil {
+		return false
+	}
+	maxAge := p.maxConnAge()
+	return maxAge > 0 && conn.age(now) >= maxAge
 }
 
 func (p *openAIWSConnPool) queueLimitPerConn() int {

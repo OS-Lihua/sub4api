@@ -1196,6 +1196,32 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						turnPromptCacheKey != "",
 					)
 				}
+				if fallbackReason == openAIWSIngressStageConnectionLimitReached {
+					lease.MarkBroken()
+					if !wroteDownstream {
+						errMsg := strings.TrimSpace(errMsgRaw)
+						if errMsg == "" {
+							errMsg = "websocket connection limit reached"
+						}
+						logOpenAIWSModeInfo(
+							"ingress_ws_connection_limit_reached account_id=%d turn=%d conn_id=%s idx=%d code=%s type=%s message=%s previous_response_id=%s store_disabled=%v",
+							account.ID,
+							turn,
+							truncateOpenAIWSLogValue(lease.ConnID(), openAIWSIDValueMaxLen),
+							eventCount,
+							errCode,
+							errType,
+							errMessage,
+							truncateOpenAIWSLogValue(turnPreviousResponseID, openAIWSIDValueMaxLen),
+							turnStoreDisabled,
+						)
+						return nil, wrapOpenAIWSIngressTurnError(
+							openAIWSIngressStageConnectionLimitReached,
+							errors.New(errMsg),
+							false,
+						)
+					}
+				}
 				// previous_response_not_found 在 ingress 模式支持单次恢复重试：
 				// 不把该 error 直接下发客户端，而是由上层去掉 previous_response_id 后重放当前 turn。
 				if incremental && originalPreviousID == "" && fallbackReason == "previous_response_not_found" && !wroteDownstream {
@@ -1518,6 +1544,71 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		skipBeforeTurn = true
 		return true
 	}
+	rebuildFullPayloadWithoutPreviousResponseID := func(turn int, connID string, trigger string, previousResponseID *string, hasFCOutput bool) bool {
+		if previousResponseID == nil || *previousResponseID == "" {
+			return false
+		}
+		if !currentTurnReplayInputExists {
+			logOpenAIWSModeInfo(
+				"ingress_ws_full_replay_skip account_id=%d turn=%d conn_id=%s trigger=%s reason=missing_replay_input previous_response_id=%s",
+				account.ID,
+				turn,
+				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+				normalizeOpenAIWSLogValue(trigger),
+				truncateOpenAIWSLogValue(*previousResponseID, openAIWSIDValueMaxLen),
+			)
+			return false
+		}
+		if hasFCOutput && !openAIWSRawItemsHaveToolCallContextForOutputs(currentTurnReplayInput) {
+			logOpenAIWSModeInfo(
+				"ingress_ws_full_replay_skip account_id=%d turn=%d conn_id=%s trigger=%s reason=function_call_output_missing_replay_context previous_response_id=%s",
+				account.ID,
+				turn,
+				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+				normalizeOpenAIWSLogValue(trigger),
+				truncateOpenAIWSLogValue(*previousResponseID, openAIWSIDValueMaxLen),
+			)
+			return false
+		}
+		updatedPayload, removed, dropErr := dropPreviousResponseIDFromRawPayload(currentPayload)
+		if dropErr != nil || !removed {
+			reason := "not_removed"
+			if dropErr != nil {
+				reason = "drop_error"
+			}
+			logOpenAIWSModeInfo(
+				"ingress_ws_full_replay_skip account_id=%d turn=%d conn_id=%s trigger=%s reason=%s previous_response_id=%s",
+				account.ID,
+				turn,
+				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+				normalizeOpenAIWSLogValue(trigger),
+				normalizeOpenAIWSLogValue(reason),
+				truncateOpenAIWSLogValue(*previousResponseID, openAIWSIDValueMaxLen),
+			)
+			return false
+		}
+		updatedWithInput, setInputErr := setOpenAIWSPayloadInputSequence(
+			updatedPayload,
+			currentTurnReplayInput,
+			true,
+		)
+		if setInputErr != nil {
+			logOpenAIWSModeInfo(
+				"ingress_ws_full_replay_skip account_id=%d turn=%d conn_id=%s trigger=%s reason=set_full_input_error previous_response_id=%s cause=%s",
+				account.ID,
+				turn,
+				truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+				normalizeOpenAIWSLogValue(trigger),
+				truncateOpenAIWSLogValue(*previousResponseID, openAIWSIDValueMaxLen),
+				truncateOpenAIWSLogValue(setInputErr.Error(), openAIWSLogValueMaxLen),
+			)
+			return false
+		}
+		currentPayload = updatedWithInput
+		currentPayloadBytes = len(updatedWithInput)
+		*previousResponseID = ""
+		return true
+	}
 	retryIngressTurn := func(relayErr error, turn int, connID string) bool {
 		if !isOpenAIWSIngressTurnRetryable(relayErr) || turnRetry >= 1 {
 			return false
@@ -1752,8 +1843,50 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			// Full history can move to another socket; a delta needs its cached context.
 			forcePreferredConn = strings.TrimSpace(openAIWSPayloadStringFromRaw(currentPayload, "previous_response_id")) != ""
 		}
+		rotateForMaxAge := false
+		if turn > 1 && sessionLease != nil && turnRetry == 0 && lastTurnClean {
+			now := time.Now()
+			if pool.isConnExpired(sessionLease.conn, now) {
+				connAgeMs := sessionLease.Age(now).Milliseconds()
+				maxAgeMs := pool.maxConnAge().Milliseconds()
+				if !isStrictAffinityTurn(currentPayload) {
+					logOpenAIWSModeInfo(
+						"ingress_ws_conn_max_age_rotate account_id=%d turn=%d conn_id=%s conn_age_ms=%d max_age_ms=%d action=reconnect",
+						account.ID,
+						turn,
+						truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
+						connAgeMs,
+						maxAgeMs,
+					)
+					resetSessionLease(true)
+					rotateForMaxAge = true
+					forcePreferredConn = false
+				} else if rebuildFullPayloadWithoutPreviousResponseID(turn, sessionConnID, "conn_max_age", &currentPreviousResponseID, hasFunctionCallOutput) {
+					logOpenAIWSModeInfo(
+						"ingress_ws_conn_max_age_rotate account_id=%d turn=%d conn_id=%s conn_age_ms=%d max_age_ms=%d action=drop_previous_response_id_reconnect",
+						account.ID,
+						turn,
+						truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
+						connAgeMs,
+						maxAgeMs,
+					)
+					resetSessionLease(true)
+					rotateForMaxAge = true
+					forcePreferredConn = false
+				} else {
+					logOpenAIWSModeInfo(
+						"ingress_ws_conn_max_age_rotate_skip account_id=%d turn=%d conn_id=%s conn_age_ms=%d max_age_ms=%d reason=strict_affinity_unreplayable",
+						account.ID,
+						turn,
+						truncateOpenAIWSLogValue(sessionConnID, openAIWSIDValueMaxLen),
+						connAgeMs,
+						maxAgeMs,
+					)
+				}
+			}
+		}
 		if sessionLease == nil {
-			acquiredLease, acquireErr := acquireTurnLease(turn, preferredConnID, forcePreferredConn, turnRetry > 0)
+			acquiredLease, acquireErr := acquireTurnLease(turn, preferredConnID, forcePreferredConn, turnRetry > 0 || rotateForMaxAge)
 			if errors.Is(acquireErr, errOpenAIWSPreferredConnUnavailable) && firstAffinity != nil && openAIWSPayloadStringFromRaw(currentPayload, "previous_response_id") == "" {
 				firstAffinity = nil
 				preferredConnID = ""
@@ -1917,12 +2050,35 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if recoverIngressPrevResponseNotFound(relayErr, turn, connID) {
 				continue
 			}
-			if retryIngressTurn(relayErr, turn, connID) {
+			isConnLimitReached := openAIWSIngressTurnRetryReason(relayErr) == openAIWSIngressStageConnectionLimitReached &&
+				isOpenAIWSIngressTurnRetryable(relayErr)
+			if isConnLimitReached && isStrictAffinityTurn(currentPayload) {
+				if turnRetry < 1 && rebuildFullPayloadWithoutPreviousResponseID(turn, connID, openAIWSIngressStageConnectionLimitReached, &currentPreviousResponseID, hasFunctionCallOutput) {
+					turnRetry++
+					logOpenAIWSModeInfo(
+						"ingress_ws_connection_limit_rotate account_id=%d turn=%d retry=%d conn_id=%s action=drop_previous_response_id_reconnect",
+						account.ID,
+						turn,
+						turnRetry,
+						truncateOpenAIWSLogValue(connID, openAIWSIDValueMaxLen),
+					)
+					resetSessionLease(true)
+					skipBeforeTurn = true
+					continue
+				}
+			} else if retryIngressTurn(relayErr, turn, connID) {
 				continue
 			}
 			finalErr := relayErr
 			if unwrapped := errors.Unwrap(relayErr); unwrapped != nil {
 				finalErr = unwrapped
+			}
+			if isConnLimitReached {
+				finalErr = NewOpenAIWSClientCloseError(
+					coderws.StatusTryAgainLater,
+					"upstream websocket connection limit reached; please reconnect",
+					finalErr,
+				)
 			}
 			if hooks != nil && hooks.AfterTurn != nil {
 				hooks.AfterTurn(turn, nil, finalErr)

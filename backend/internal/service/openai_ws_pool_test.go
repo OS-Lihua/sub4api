@@ -2642,3 +2642,77 @@ func TestOpenAIWSConnPool_SnapshotTransportMetrics(t *testing.T) {
 	require.Equal(t, int64(2), snapshot.ProxyClientCacheMisses)
 	require.InDelta(t, 1.0/3.0, snapshot.TransportReuseRatio, 0.0001)
 }
+
+func TestOpenAIWSConnPool_AcquireSkipsExpiredIdleConnWithinCleanupWindow(t *testing.T) {
+	require.Equal(t, 55*time.Minute, openAIWSConnMaxAge)
+
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
+	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 2
+	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 2
+	pool := newOpenAIWSConnPool(cfg)
+
+	fresh := &openAIWSCaptureConn{}
+	dialer := &openAIWSQueueDialer{conns: []openAIWSClientConn{fresh}}
+	pool.setClientDialerForTest(dialer)
+
+	account := &Account{ID: 92, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 2}
+	headers := http.Header{"User-Agent": []string{"unit-test/1.0"}}
+	ap := pool.getOrCreateAccountPool(account.ID)
+
+	expired := newOpenAIWSConn("expired_56m", account.ID, &openAIWSCaptureConn{}, nil)
+	expired.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(account, headers)
+	expired.createdAtNano.Store(time.Now().Add(-56 * time.Minute).UnixNano())
+	expired.lastUsedNano.Store(time.Now().Add(-5 * time.Second).UnixNano())
+
+	ap.mu.Lock()
+	ap.conns[expired.id] = expired
+	ap.lastCleanupAt = time.Now()
+	ap.mu.Unlock()
+
+	lease, err := pool.Acquire(context.Background(), openAIWSAcquireRequest{
+		Account: account,
+		WSURL:   "wss://example.com/v1/responses",
+		Headers: headers,
+	})
+	require.NoError(t, err)
+	defer lease.Release()
+
+	require.False(t, lease.Reused(), "expired idle conn should not be reused even inside cleanup throttle window")
+	require.NotEqual(t, expired.id, lease.ConnID())
+	require.Equal(t, 1, dialer.DialCount())
+
+	ap.mu.Lock()
+	_, stillPresent := ap.conns[expired.id]
+	ap.mu.Unlock()
+	require.False(t, stillPresent)
+}
+
+func TestOpenAIWSConnPool_CleanupPreservesPinnedExpiredConn(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
+	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 2
+	pool := newOpenAIWSConnPool(cfg)
+
+	account := &Account{ID: 93, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 2}
+	headers := http.Header{"User-Agent": []string{"unit-test/1.0"}}
+	ap := pool.getOrCreateAccountPool(account.ID)
+
+	pinned := newOpenAIWSConn("pinned_56m", account.ID, &openAIWSCaptureConn{}, nil)
+	pinned.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(account, headers)
+	pinned.createdAtNano.Store(time.Now().Add(-56 * time.Minute).UnixNano())
+	ap.mu.Lock()
+	ap.conns[pinned.id] = pinned
+	ap.mu.Unlock()
+	require.True(t, pool.PinConn(account.ID, pinned.id))
+
+	var evicted []*openAIWSConn
+	ap.mu.Lock()
+	pool.cleanupExpiredIdleConnsLocked(ap, time.Now(), &evicted)
+	_, stillPresent := ap.conns[pinned.id]
+	ap.mu.Unlock()
+	closeOpenAIWSConns(evicted)
+
+	require.True(t, stillPresent, "pinned conn should not be evicted by idle expiry sweep")
+	require.Empty(t, evicted)
+}
