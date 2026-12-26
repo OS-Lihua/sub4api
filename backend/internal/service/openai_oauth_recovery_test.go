@@ -240,3 +240,131 @@ func TestOpenAIRefreshErrorClassification_DoesNotDisableTransientGrantResponses(
 	require.True(t, isNonRetryableRefreshError(openai.NewRefreshTokenError(401, []byte(`{"error":"unknown"}`))))
 	require.True(t, isSharedProviderRefreshError(openai.NewRefreshTokenError(400, []byte(`{"error":"invalid_client"}`))))
 }
+
+type openAIRecoveryConditionalRepo struct {
+	openAIRecoveryRepo
+	conditionalCalls int
+	lastErrorMsg     string
+	forceStale       bool
+}
+
+func (r *openAIRecoveryConditionalRepo) SetOpenAIOAuthErrorIfCredentialsUnchanged(_ context.Context, id int64, expectedCredentials map[string]any, errorMsg string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.conditionalCalls++
+	if r.forceStale || r.account == nil || r.account.ID != id || r.account.Status != StatusActive {
+		return false, nil
+	}
+	expected := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: expectedCredentials}
+	if r.account.GetOpenAIAccessToken() != expected.GetOpenAIAccessToken() ||
+		r.account.GetOpenAIRefreshToken() != expected.GetOpenAIRefreshToken() {
+		return false, nil
+	}
+	r.account.Status = StatusError
+	r.account.Schedulable = false
+	r.account.ErrorMessage = errorMsg
+	r.lastErrorMsg = errorMsg
+	return true, nil
+}
+
+type openAIRecoveryRuntimeBlocker struct {
+	calls  int
+	reason string
+}
+
+func (b *openAIRecoveryRuntimeBlocker) BlockAccountScheduling(_ *Account, _ time.Time, reason string) {
+	b.calls++
+	b.reason = reason
+}
+
+func (b *openAIRecoveryRuntimeBlocker) ClearAccountSchedulingBlock(int64) {}
+
+func TestOpenAIOAuthRecovery_PermanentRejectionConditionallyQuarantinesMatchingVersion(t *testing.T) {
+	account, baseRepo, executor, provider := newOpenAIRecoveryFixture()
+	repo := &openAIRecoveryConditionalRepo{openAIRecoveryRepo: openAIRecoveryRepo{account: snapshotOAuthRefreshAccount(baseRepo.account)}}
+	blocker := &openAIRecoveryRuntimeBlocker{}
+	provider.accountRepo = repo
+	provider.refreshAPI = NewOAuthRefreshAPI(repo, nil)
+	provider.runtimeBlocker = blocker
+	account.Credentials["expires_at"] = time.Now().Add(4 * time.Minute).UTC().Format(time.RFC3339)
+	repo.account = snapshotOAuthRefreshAccount(account)
+
+	executor.refresh = func(context.Context, *Account) (map[string]any, error) {
+		return nil, openai.NewRefreshTokenError(401, []byte(`{"error":{"code":"refresh_token_invalidated","message":"secret-token"}}`))
+	}
+
+	_, err := provider.GetAccessToken(context.Background(), account)
+	var rejection *openai.RefreshTokenError
+	require.ErrorAs(t, err, &rejection)
+	require.True(t, rejection.Permanent)
+	require.Equal(t, 1, repo.conditionalCalls)
+	require.Equal(t, StatusError, repo.account.Status)
+	require.False(t, repo.account.Schedulable)
+	require.NotContains(t, repo.lastErrorMsg, "secret")
+	require.Equal(t, 1, blocker.calls)
+	require.Equal(t, string(OpenAIOAuthRejectedReason), blocker.reason)
+}
+
+func TestOpenAIOAuthRecovery_PermanentRejectionSkipsQuarantineWhenCredentialsChanged(t *testing.T) {
+	account, baseRepo, executor, provider := newOpenAIRecoveryFixture()
+	repo := &openAIRecoveryConditionalRepo{
+		openAIRecoveryRepo: openAIRecoveryRepo{account: snapshotOAuthRefreshAccount(baseRepo.account)},
+		forceStale:         true,
+	}
+	blocker := &openAIRecoveryRuntimeBlocker{}
+	provider.accountRepo = repo
+	provider.refreshAPI = NewOAuthRefreshAPI(repo, nil)
+	provider.runtimeBlocker = blocker
+	account.Credentials["expires_at"] = time.Now().Add(4 * time.Minute).UTC().Format(time.RFC3339)
+	repo.account = snapshotOAuthRefreshAccount(account)
+
+	executor.refresh = func(context.Context, *Account) (map[string]any, error) {
+		return nil, openai.NewRefreshTokenError(401, []byte(`{"error":{"code":"refresh_token_reused"}}`))
+	}
+
+	_, err := provider.GetAccessToken(context.Background(), account)
+	require.Error(t, err)
+	require.Equal(t, 1, repo.conditionalCalls)
+	require.Equal(t, StatusActive, repo.account.Status)
+	require.True(t, repo.account.Schedulable)
+	require.Zero(t, blocker.calls)
+}
+
+func TestOpenAIOAuthRecovery_RecordUnauthorizedAfterRefreshConditionallyQuarantines(t *testing.T) {
+	account, baseRepo, _, provider := newOpenAIRecoveryFixture()
+	repo := &openAIRecoveryConditionalRepo{openAIRecoveryRepo: openAIRecoveryRepo{account: snapshotOAuthRefreshAccount(baseRepo.account)}}
+	blocker := &openAIRecoveryRuntimeBlocker{}
+	provider.accountRepo = repo
+	provider.refreshAPI = NewOAuthRefreshAPI(repo, nil)
+	provider.runtimeBlocker = blocker
+
+	token, err := provider.RefreshAfterUnauthorized(context.Background(), account, "rejected-access")
+	require.NoError(t, err)
+
+	provider.RecordUnauthorizedAfterRefresh(context.Background(), account, token)
+	require.Equal(t, 1, repo.conditionalCalls)
+	require.Equal(t, StatusError, repo.account.Status)
+	require.False(t, repo.account.Schedulable)
+	require.Equal(t, 1, blocker.calls)
+}
+
+func TestWrapOpenAIAccessTokenError_PermanentRejectionTriggersFailover(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	account := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	permanent := openai.NewRefreshTokenError(401, []byte(`{"error":{"code":"refresh_token_reused"}}`))
+	wrapped := svc.wrapOpenAIAccessTokenError(nil, account, permanent)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, wrapped, &failoverErr)
+	require.True(t, failoverErr.IsCredentialFailure())
+	require.True(t, failoverErr.ShouldRetryNextAccount())
+	require.Equal(t, GatewayFailureStageAccountAuth, failoverErr.Stage)
+	require.Equal(t, GatewayFailureScopeAccount, failoverErr.Scope)
+	require.Equal(t, OpenAIOAuthRejectedReason, failoverErr.Reason)
+
+	transient := openai.NewRefreshTokenError(503, []byte(`{"error":"server_error"}`))
+	require.Same(t, transient, svc.wrapOpenAIAccessTokenError(nil, account, transient))
+
+	other := errors.New("other error")
+	require.Equal(t, other, svc.wrapOpenAIAccessTokenError(nil, account, other))
+}

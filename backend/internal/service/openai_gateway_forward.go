@@ -846,7 +846,7 @@ func (s *OpenAIGatewayService) forwardWithoutHostedWebSearch(ctx context.Context
 	// Get access token
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
-		return nil, err
+		return nil, s.wrapOpenAIAccessTokenError(c, account, err)
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
 

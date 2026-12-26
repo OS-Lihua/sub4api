@@ -380,6 +380,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// 5. Get access token
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
+		wrapped := s.wrapOpenAIAccessTokenError(c, account, err)
+		var failoverErr *UpstreamFailoverError
+		if errors.As(wrapped, &failoverErr) {
+			return nil, failoverErr
+		}
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
 

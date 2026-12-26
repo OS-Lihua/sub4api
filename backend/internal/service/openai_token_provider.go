@@ -152,6 +152,7 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 				return "", errors.New("OpenAI OAuth credential state is unavailable")
 			}
 			if failure := p.refreshAPI.openAIRefreshFailure(latest); failure != nil {
+				p.quarantineRejectedOpenAIOAuthAccount(latest, failure)
 				return "", failure
 			}
 			account = latest
@@ -198,6 +199,9 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 		if err != nil {
 			var rejection *openai.RefreshTokenError
 			if errors.As(err, &rejection) && rejection.Permanent {
+				if result != nil && result.Account != nil {
+					p.quarantineRejectedOpenAIOAuthAccount(result.Account, rejection)
+				}
 				return "", rejection
 			}
 			var stateUnavailable *oauthRefreshStateUnavailableError

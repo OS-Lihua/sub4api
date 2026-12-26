@@ -261,6 +261,32 @@ func TestAccountRepository_UpdateGrokOAuthCredentialsIfUnchanged_UsesExactAttemp
 	require.Equal(t, &proxyID, exec.execArgs[0][5])
 }
 
+func TestAccountRepository_SetOpenAIOAuthErrorIfCredentialsUnchanged_UsesExactCredentialsAndAtomicOutbox(t *testing.T) {
+	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+
+	applied, err := repo.SetOpenAIOAuthErrorIfCredentialsUnchanged(
+		context.Background(),
+		42,
+		map[string]any{"access_token": "tok", "refresh_token": "ref", "_token_version": int64(11)},
+		"OpenAI OAuth credentials permanently rejected; sign in again",
+	)
+
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Len(t, exec.execQueries, 1)
+	normalized := normalizeSQLWhitespace(exec.execQueries[0])
+	require.Contains(t, normalized, "WITH updated AS")
+	require.Contains(t, normalized, "status = $1")
+	require.Contains(t, normalized, "schedulable = FALSE")
+	require.Contains(t, normalized, "credentials = $7::jsonb")
+	require.Contains(t, normalized, "INSERT INTO scheduler_outbox")
+	require.Len(t, exec.execArgs[0], 8)
+	require.Equal(t, service.PlatformOpenAI, exec.execArgs[0][3])
+	require.Equal(t, service.AccountTypeOAuth, exec.execArgs[0][4])
+	require.Equal(t, service.StatusActive, exec.execArgs[0][5])
+}
+
 func TestAccountRepository_ListOAuthRefreshCandidatePage_SQLFilter(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
 	require.NoError(t, err)
