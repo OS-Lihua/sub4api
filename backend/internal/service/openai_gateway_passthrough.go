@@ -366,7 +366,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	// Get access token
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
-		return nil, err
+		return nil, s.wrapOpenAIAccessTokenError(c, account, err)
 	}
 
 	proxyURL := ""
