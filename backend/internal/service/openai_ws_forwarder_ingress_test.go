@@ -63,6 +63,17 @@ func TestIsOpenAIWSIngressPreviousResponseNotFound(t *testing.T) {
 	))
 }
 
+func TestIsOpenAIWSIngressTurnRetryable_ConnectionLimitReached(t *testing.T) {
+	t.Parallel()
+
+	require.True(t, isOpenAIWSIngressTurnRetryable(
+		wrapOpenAIWSIngressTurnError(openAIWSIngressStageConnectionLimitReached, errors.New("limit reached"), false),
+	))
+	require.False(t, isOpenAIWSIngressTurnRetryable(
+		wrapOpenAIWSIngressTurnError(openAIWSIngressStageConnectionLimitReached, errors.New("limit reached"), true),
+	))
+}
+
 func TestOpenAIWSIngressPreviousResponseRecoveryEnabled(t *testing.T) {
 	t.Parallel()
 

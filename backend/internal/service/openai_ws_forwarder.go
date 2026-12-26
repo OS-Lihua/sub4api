@@ -44,6 +44,7 @@ const (
 	openAIWSStoreDisabledConnModeOff      = "off"
 
 	openAIWSIngressStagePreviousResponseNotFound = "previous_response_not_found"
+	openAIWSIngressStageConnectionLimitReached   = "ws_connection_limit_reached"
 	openAIWSMaxPrevResponseIDDeletePasses        = 8
 )
 
@@ -172,7 +173,7 @@ func isOpenAIWSIngressTurnRetryable(err error) bool {
 		return false
 	}
 	switch turnErr.stage {
-	case "write_upstream", "read_upstream", "session_context_lost":
+	case "write_upstream", "read_upstream", "session_context_lost", openAIWSIngressStageConnectionLimitReached:
 		return true
 	default:
 		return false
