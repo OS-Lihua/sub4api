@@ -1183,6 +1183,14 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			}
 		}
 
+		if parsed.StreamFailure && (parsed.ErrorType == "" || parsed.ErrorType == "upstream_error") {
+			if streamErr, ok := service.GetOpsStreamError(c); ok && streamErr.ErrType != "" {
+				parsed.ErrorType = streamErr.ErrType
+			} else if parsed.Code == gatewayConcurrencyLimitCode || parsed.Code == gatewayQueueFullCode {
+				parsed.ErrorType = "rate_limit_error"
+			}
+		}
+
 		normalizedType := normalizeOpsErrorType(parsed.ErrorType, parsed.Code)
 
 		phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, normalizedType, parsed.Message, parsed.Code, status)
@@ -1243,7 +1251,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}
 		applyOpsLatencyFieldsFromContext(c, entry)
 		applyOpsUpstreamFieldsFromContext(c, entry)
-		if parsed.StreamFailure {
+		if parsed.StreamFailure && errorOwner == "provider" {
 			if message := strings.TrimSpace(parsed.Message); message != "" {
 				entry.UpstreamErrorMessage = &message
 			}
@@ -2048,12 +2056,15 @@ func inferResponsesFailedOpsErrorType(code string) string {
 	}
 }
 
-func inferStreamFailureStatus(_ *gin.Context, parsed parsedOpsError) int {
+func inferStreamFailureStatus(c *gin.Context, parsed parsedOpsError) int {
 	if parsed.StatusCode >= 400 && parsed.StatusCode <= 599 {
 		return parsed.StatusCode
 	}
+	if streamErr, ok := service.GetOpsStreamError(c); ok && streamErr.IntendedStatus >= 400 && streamErr.IntendedStatus <= 599 {
+		return streamErr.IntendedStatus
+	}
 	switch strings.TrimSpace(parsed.Code) {
-	case "rate_limit_exceeded":
+	case "rate_limit_exceeded", gatewayConcurrencyLimitCode, gatewayQueueFullCode:
 		return http.StatusTooManyRequests
 	case "permission_denied", "permission_error", "insufficient_permissions", "cyber_policy", "content_policy":
 		return http.StatusForbidden
@@ -2155,6 +2166,8 @@ func normalizeOpsErrorType(errType string, code string) string {
 		return "billing_error"
 	case opsCodeUsageLimitExceeded, opsCodeSubscriptionNotFound, opsCodeSubscriptionInvalid:
 		return "subscription_error"
+	case gatewayConcurrencyLimitCode, gatewayQueueFullCode:
+		return "rate_limit_error"
 	default:
 		return "api_error"
 	}
@@ -2177,6 +2190,9 @@ func classifyOpsPhase(errType, message, code string) string {
 	case "billing_error", "subscription_error":
 		return "request"
 	case "rate_limit_error":
+		if strings.Contains(msg, "concurrency limit exceeded for account") {
+			return "routing"
+		}
 		if strings.Contains(msg, "concurrency") || strings.Contains(msg, "pending") || strings.Contains(msg, "queue") {
 			return "request"
 		}
@@ -2243,8 +2259,10 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	msg := strings.ToLower(message)
 	effectiveUpstreamError := upstreamError && !localModelConfiguration
 	localClientAuthError := !effectiveUpstreamError && phase == "auth" && isOpsClientAuthError(code, msg)
-	localBusinessLimited := !effectiveUpstreamError && classifyOpsIsBusinessLimited(errType, phase, code, status, message, localClientAuthError)
-	isBusinessLimited = localModelConfiguration || routingCapacityLimited || (clientBusinessLimited && !effectiveUpstreamError) || localBusinessLimited
+	// 号池/账号侧容量不足（routingCapacityLimited）属于平台供给失败，必须计入 SLA，
+	// 不得归为客户端业务限流（is_business_limited）。
+	localBusinessLimited := !effectiveUpstreamError && !routingCapacityLimited && classifyOpsIsBusinessLimited(errType, phase, code, status, message, localClientAuthError)
+	isBusinessLimited = localModelConfiguration || (clientBusinessLimited && !effectiveUpstreamError) || localBusinessLimited
 	errorOwner = classifyOpsErrorOwner(phase, message)
 	errorSource = classifyOpsErrorSource(phase, message)
 	return phase, isBusinessLimited, errorOwner, errorSource
@@ -2318,7 +2336,7 @@ func isOpsLocalBusinessLimitError(code string, msg string) bool {
 		strings.Contains(msg, "usage quota exhausted for this platform") ||
 		strings.Contains(msg, "requests-per-minute limit exceeded") ||
 		strings.Contains(msg, "too many pending requests") ||
-		strings.Contains(msg, "concurrency limit exceeded") ||
+		(strings.Contains(msg, "concurrency limit exceeded") && !strings.Contains(msg, "concurrency limit exceeded for account")) ||
 		strings.Contains(msg, "image generation concurrency limit exceeded") ||
 		strings.Contains(msg, "this group is restricted to claude code clients") ||
 		strings.Contains(msg, "this group does not allow /v1/messages dispatch") ||

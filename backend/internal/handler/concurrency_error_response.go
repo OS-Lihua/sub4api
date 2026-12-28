@@ -36,3 +36,12 @@ func concurrencyErrorResponse(err error, slotType string) (int, string, string, 
 
 	return http.StatusServiceUnavailable, "api_error", "", "Service temporarily unavailable, please retry later"
 }
+
+func isAccountConcurrencyCapacityError(err error) bool {
+	var waitQueueFullErr *WaitQueueFullError
+	if errors.As(err, &waitQueueFullErr) {
+		return true
+	}
+	var concurrencyErr *ConcurrencyError
+	return errors.As(err, &concurrencyErr)
+}

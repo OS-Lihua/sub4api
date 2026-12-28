@@ -593,6 +593,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 					zap.Int64("account_id", account.ID),
 					zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
 				)
+				markOpsRoutingCapacityLimited(c)
 				googleError(c, http.StatusTooManyRequests, "Too many pending requests, please retry later")
 				return
 			}
@@ -633,7 +634,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			reqLog.Debug("gemini.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 			if fs.RecordProfitVeto(account.ID) == FailoverExhausted {
 				reqLog.Warn("gemini.profit_veto_attempts_exhausted", zap.Int("profit_veto_count", fs.ProfitVetoCount()))
-				markOpsRoutingCapacityLimited(c)
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
 				googleError(c, http.StatusServiceUnavailable, profitVetoExhaustedMessage)
 				return
 			}
@@ -858,6 +859,9 @@ func googleError(c *gin.Context, status int, message string) {
 // 沿用 concurrencyErrorResponse 的统一映射（客户端断开为 499）。
 func googleConcurrencyError(c *gin.Context, err error, slotType string) {
 	status, _, _, message := concurrencyErrorResponse(err, slotType)
+	if slotType == "account" && status != statusClientClosedRequest && isAccountConcurrencyCapacityError(err) {
+		markOpsRoutingCapacityLimited(c)
+	}
 	googleError(c, status, message)
 }
 

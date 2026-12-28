@@ -597,7 +597,8 @@ func TestNormalizeOpsPersistentUserAgentBoundsAndPreservesUTF8(t *testing.T) {
 
 // 就地(in-band) SSE 错误挂在已固化的 HTTP 200 流上：wire 状态码为 200，
 // 常规 status>=400 采集路径不会触发。logOpsStreamError 必须据 MarkOpsStreamError
-// 补记一条错误日志，且用 IntendedStatus(429) 分级、StatusCode 仍记 wire 的 200。
+// 验证带内流并发限流：用户侧并发超限仍按业务限制记录（wire 200），
+// 账号池侧并发打满计入 SLA 并按语义状态码 429 / routing / platform 落库。
 func TestLogOpsStreamError_RecordsInBandConcurrencyLimit(t *testing.T) {
 	setupOpsErrorLogTestQueue(t, 4)
 
@@ -608,7 +609,7 @@ func TestLogOpsStreamError_RecordsInBandConcurrencyLimit(t *testing.T) {
 	c.Set(opsModelKey, "test-model")
 
 	service.MarkOpsStreamError(c, "rate_limit_error",
-		"Concurrency limit exceeded for account, please retry later", http.StatusTooManyRequests)
+		"Concurrency limit exceeded for user, please retry later", http.StatusTooManyRequests)
 
 	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	logOpsStreamError(c, ops, http.StatusOK)
@@ -625,7 +626,37 @@ func TestLogOpsStreamError_RecordsInBandConcurrencyLimit(t *testing.T) {
 	require.Equal(t, http.StatusOK, job.entry.StatusCode) // wire 状态码保持 200
 	require.Equal(t, "P1", job.entry.Severity)            // 用 IntendedStatus 429 分级
 	require.Equal(t, "test-model", job.entry.Model)
-	require.Equal(t, "Concurrency limit exceeded for account, please retry later", job.entry.ErrorMessage)
+	require.Equal(t, "Concurrency limit exceeded for user, please retry later", job.entry.ErrorMessage)
+}
+
+func TestLogOpsStreamError_AccountConcurrencyLimitCountsTowardsSLA(t *testing.T) {
+	setupOpsErrorLogTestQueue(t, 4)
+
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Set(opsModelKey, "gpt-6.3-astra")
+
+	markOpsRoutingCapacityLimited(c)
+	service.MarkOpsStreamFailure(c, "rate_limit_error", gatewayConcurrencyLimitCode,
+		"Concurrency limit exceeded for account, please retry later", http.StatusTooManyRequests)
+
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	logOpsStreamError(c, ops, http.StatusOK)
+
+	require.Equal(t, int64(1), OpsErrorLogEnqueuedTotal())
+	job := <-opsErrorLogQueue
+	require.NotNil(t, job.entry)
+	require.Equal(t, "rate_limit_error", job.entry.ErrorType)
+	require.Equal(t, "routing", job.entry.ErrorPhase)
+	require.Equal(t, "platform", job.entry.ErrorOwner)
+	require.Equal(t, "gateway", job.entry.ErrorSource)
+	require.False(t, job.entry.IsBusinessLimited)
+	require.Equal(t, http.StatusTooManyRequests, job.entry.StatusCode)
+	require.Nil(t, job.entry.UpstreamStatusCode)
+	require.Equal(t, "P1", job.entry.Severity)
+	require.Equal(t, "gpt-6.3-astra", job.entry.Model)
 }
 
 func TestLogOpsStreamError_UpstreamFailureCountsTowardsSLA(t *testing.T) {
@@ -812,7 +843,7 @@ func TestNormalizeOpsErrorType(t *testing.T) {
 	}
 }
 
-func TestClassifyOpsNoAvailableAccountsExcludedFromSLA(t *testing.T) {
+func TestClassifyOpsNoAvailableAccountsCountsTowardsSLA(t *testing.T) {
 	const message = "No available accounts"
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
@@ -825,12 +856,12 @@ func TestClassifyOpsNoAvailableAccountsExcludedFromSLA(t *testing.T) {
 
 	require.Equal(t, "api_error", errType)
 	require.Equal(t, "routing", phase)
-	require.True(t, isBusinessLimited)
+	require.False(t, isBusinessLimited)
 	require.Equal(t, "platform", errorOwner)
 	require.Equal(t, "gateway", errorSource)
 }
 
-func TestClassifyOpsRoutingCapacityMarkerExcludesMaskedSelectionFailureFromSLA(t *testing.T) {
+func TestClassifyOpsRoutingCapacityMarkerCountsMaskedSelectionFailureForSLA(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -846,7 +877,7 @@ func TestClassifyOpsRoutingCapacityMarkerExcludesMaskedSelectionFailureFromSLA(t
 	)
 
 	require.Equal(t, "routing", phase)
-	require.True(t, isBusinessLimited)
+	require.False(t, isBusinessLimited)
 	require.Equal(t, "platform", errorOwner)
 	require.Equal(t, "gateway", errorSource)
 }
@@ -1413,16 +1444,196 @@ func TestClassifyOpsUnsupportedModelExcludedFromSLA(t *testing.T) {
 			gin.SetMode(gin.TestMode)
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
-			markOpsRoutingCapacityLimited(c)
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 
 			errType := normalizeOpsErrorType("api_error", "")
-			phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, message, "", http.StatusServiceUnavailable)
+			phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, errType, message, "", http.StatusNotFound)
 
 			require.Equal(t, "api_error", errType)
 			require.Equal(t, "routing", phase)
 			require.True(t, isBusinessLimited)
 			require.Equal(t, "platform", errorOwner)
 			require.Equal(t, "gateway", errorSource)
+		})
+	}
+}
+
+func TestOpsErrorLoggerMiddleware_ResponsesSSEAccountConcurrencyLimitCountsForSLAAndRecords429(t *testing.T) {
+	setupOpsErrorLogTestQueue(t, 4)
+	gin.SetMode(gin.TestMode)
+
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.Use(OpsErrorLoggerMiddleware(ops))
+	router.POST("/v1/responses", func(c *gin.Context) {
+		c.Set(opsModelKey, "gpt-6.3-astra")
+		c.Set(opsStreamKey, true)
+		c.Header("Content-Type", "text/event-stream")
+		c.Status(http.StatusOK)
+		markOpsRoutingCapacityLimited(c)
+		service.MarkOpsStreamFailure(
+			c,
+			"rate_limit_error",
+			gatewayConcurrencyLimitCode,
+			"Concurrency limit exceeded for account, please retry later",
+			http.StatusTooManyRequests,
+		)
+		require.True(t, writeResponsesFailedSSE(
+			c,
+			"rate_limit_error",
+			gatewayConcurrencyLimitCode,
+			"Concurrency limit exceeded for account, please retry later",
+		))
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, int64(1), OpsErrorLogEnqueuedTotal())
+	job := <-opsErrorLogQueue
+	require.NotNil(t, job.entry)
+	require.Equal(t, http.StatusTooManyRequests, job.entry.StatusCode)
+	require.Equal(t, "rate_limit_error", job.entry.ErrorType)
+	require.Equal(t, "routing", job.entry.ErrorPhase)
+	require.Equal(t, "platform", job.entry.ErrorOwner)
+	require.Equal(t, "gateway", job.entry.ErrorSource)
+	require.False(t, job.entry.IsBusinessLimited)
+	require.Nil(t, job.entry.UpstreamStatusCode)
+	require.Nil(t, job.entry.UpstreamErrorMessage)
+}
+
+func TestOpsErrorLoggerMiddleware_ResponsesSSEUserConcurrencyLimitStaysBusinessLimited429(t *testing.T) {
+	setupOpsErrorLogTestQueue(t, 4)
+	gin.SetMode(gin.TestMode)
+
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.Use(OpsErrorLoggerMiddleware(ops))
+	router.POST("/v1/responses", func(c *gin.Context) {
+		c.Set(opsModelKey, "gpt-6.3-astra")
+		c.Set(opsStreamKey, true)
+		c.Header("Content-Type", "text/event-stream")
+		c.Status(http.StatusOK)
+		service.MarkOpsStreamError(
+			c,
+			"rate_limit_error",
+			"Concurrency limit exceeded for user, please retry later",
+			http.StatusTooManyRequests,
+		)
+		require.True(t, writeResponsesFailedSSE(
+			c,
+			"rate_limit_error",
+			gatewayConcurrencyLimitCode,
+			"Concurrency limit exceeded for user, please retry later",
+		))
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, int64(1), OpsErrorLogEnqueuedTotal())
+	job := <-opsErrorLogQueue
+	require.NotNil(t, job.entry)
+	require.Equal(t, http.StatusTooManyRequests, job.entry.StatusCode)
+	require.Equal(t, "rate_limit_error", job.entry.ErrorType)
+	require.Equal(t, "request", job.entry.ErrorPhase)
+	require.Equal(t, "client", job.entry.ErrorOwner)
+	require.Equal(t, "client_request", job.entry.ErrorSource)
+	require.True(t, job.entry.IsBusinessLimited)
+	require.Nil(t, job.entry.UpstreamStatusCode)
+}
+
+func TestOpsErrorLoggerMiddleware_AccountWaitQueueFullCountsForSLA(t *testing.T) {
+	setupOpsErrorLogTestQueue(t, 4)
+	gin.SetMode(gin.TestMode)
+
+	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.Use(OpsErrorLoggerMiddleware(ops))
+	router.POST("/v1/responses", func(c *gin.Context) {
+		c.Set(opsModelKey, "gpt-6.3-astra")
+		markOpsRoutingCapacityLimited(c)
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error": gin.H{
+				"type":    "rate_limit_error",
+				"code":    gatewayQueueFullCode,
+				"message": "Too many pending requests, please retry later",
+			},
+		})
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, int64(1), OpsErrorLogEnqueuedTotal())
+	job := <-opsErrorLogQueue
+	require.NotNil(t, job.entry)
+	require.Equal(t, http.StatusTooManyRequests, job.entry.StatusCode)
+	require.Equal(t, "routing", job.entry.ErrorPhase)
+	require.Equal(t, "platform", job.entry.ErrorOwner)
+	require.Equal(t, "gateway", job.entry.ErrorSource)
+	require.False(t, job.entry.IsBusinessLimited)
+}
+
+func TestOpsErrorLoggerMiddleware_WebSocketRoutingCapacity1013CountsForSLA(t *testing.T) {
+	tests := []struct {
+		name           string
+		intendedStatus int
+		errType        string
+		errCode        string
+		opsMessage     string
+		closeReason    string
+	}{
+		{
+			name:           "account busy 429",
+			intendedStatus: http.StatusTooManyRequests,
+			errType:        "rate_limit_error",
+			errCode:        gatewayConcurrencyLimitCode,
+			opsMessage:     "Concurrency limit exceeded for account, please retry later",
+			closeReason:    "account is busy, please retry later",
+		},
+		{
+			name:           "no available account 503",
+			intendedStatus: http.StatusServiceUnavailable,
+			errType:        "api_error",
+			errCode:        "ws_no_available_account",
+			opsMessage:     "Service temporarily unavailable",
+			closeReason:    "no available account",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupOpsErrorLogTestQueue(t, 4)
+			gin.SetMode(gin.TestMode)
+
+			ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			router := gin.New()
+			router.Use(OpsErrorLoggerMiddleware(ops))
+			router.GET("/v1/responses", func(c *gin.Context) {
+				setOpenAIClientTransportWS(c)
+				setOpsRequestContext(c, "gpt-6.3-astra", true)
+				c.Status(http.StatusSwitchingProtocols)
+				closeOpenAIWSRoutingCapacityError(c, nil, tt.intendedStatus, tt.errType, tt.errCode, tt.opsMessage, tt.closeReason)
+			})
+
+			req := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			require.Equal(t, int64(1), OpsErrorLogEnqueuedTotal())
+			job := <-opsErrorLogQueue
+			require.NotNil(t, job.entry)
+			require.Equal(t, tt.intendedStatus, job.entry.StatusCode)
+			require.Equal(t, "routing", job.entry.ErrorPhase)
+			require.Equal(t, "platform", job.entry.ErrorOwner)
+			require.Equal(t, "gateway", job.entry.ErrorSource)
+			require.False(t, job.entry.IsBusinessLimited)
+			require.Nil(t, job.entry.UpstreamStatusCode)
+			require.Equal(t, "gpt-6.3-astra", job.entry.Model)
 		})
 	}
 }
