@@ -733,7 +733,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 			if len(failedAccountIDs) == 0 {
 				if legacyCompact && errors.Is(err, service.ErrNoAvailableCompactAccounts) {
-					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "compact_not_supported", "No available accounts support /responses/compact", streamStarted)
 					return
 				}
@@ -2214,7 +2214,7 @@ func (h *OpenAIGatewayHandler) handleOpenAIProfitVetoExhausted(
 	vetoCount int,
 ) {
 	reqLog.Warn("openai.profit_veto_attempts_exhausted", zap.Int("profit_veto_count", vetoCount))
-	markOpsRoutingCapacityLimited(c)
+	service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
 	h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage, streamStarted)
 }
 
@@ -2247,7 +2247,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 ) (func(), openAISlotAcquireResult) {
 	if writeError == nil {
 		writeError = func(status int, errType, code, message string) {
-			h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, *streamStarted, false)
+			h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, *streamStarted, status != statusClientClosedRequest)
 		}
 	}
 	if selection == nil || selection.Account == nil {
@@ -2293,6 +2293,9 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	)
 	if err != nil {
 		reqLog.Warn("openai.account_slot_quick_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+		if isAccountConcurrencyCapacityError(err) {
+			markOpsRoutingCapacityLimited(c)
+		}
 		status, errType, code, message := concurrencyErrorResponse(err, "account")
 		writeError(status, errType, code, message)
 		return nil, openAISlotAcquireFailed
@@ -2324,6 +2327,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 			zap.Int64("account_id", account.ID),
 			zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
 		)
+		markOpsRoutingCapacityLimited(c)
 		writeError(http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later")
 		return nil, openAISlotAcquireFailed
 	}
@@ -2347,6 +2351,9 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	)
 	if err != nil {
 		reqLog.Warn("openai.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+		if isAccountConcurrencyCapacityError(err) {
+			markOpsRoutingCapacityLimited(c)
+		}
 		status, errType, code, message := concurrencyErrorResponse(err, "account")
 		writeError(status, errType, code, message)
 		return nil, openAISlotAcquireFailed
@@ -2461,7 +2468,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	if err != nil {
 		if errors.Is(context.Cause(ctx), service.ErrOpenAIWSIngressLeaseLost) {
 			reqLog.Warn("openai.websocket_ingress_lease_lost_before_first_message", zap.Error(err))
-			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "websocket ingress capacity lease lost; please reconnect")
+			closeOpenAIWSRoutingCapacityError(c, wsConn, http.StatusServiceUnavailable, "api_error", "ws_ingress_lease_lost", "websocket ingress capacity lease lost; please reconnect", "websocket ingress capacity lease lost; please reconnect")
 			return
 		}
 		closeStatus, closeReason := summarizeWSCloseErrorForLog(err)
@@ -2789,7 +2796,19 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			if lastFailoverErr != nil {
 				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 			} else {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, wsForwardModel, reqModel, requestPlatform)
+				if cls.ModelNotFound {
+					service.MarkOpsStreamErrorValue(c, service.OpsStreamError{
+						ErrType:        cls.ErrType,
+						Message:        cls.Message,
+						IntendedStatus: cls.Status,
+						RequestScoped:  true,
+					})
+					closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+				} else {
+					cls = classifySelectionFailureError(err, cls)
+					closeOpenAIWSRoutingCapacityError(c, wsConn, cls.Status, cls.ErrType, "ws_no_available_account", cls.Message, "no available account")
+				}
 			}
 			return
 		}
@@ -2797,7 +2816,18 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			if lastFailoverErr != nil {
 				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 			} else {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, wsForwardModel, reqModel, requestPlatform)
+				if cls.ModelNotFound {
+					service.MarkOpsStreamErrorValue(c, service.OpsStreamError{
+						ErrType:        cls.ErrType,
+						Message:        cls.Message,
+						IntendedStatus: cls.Status,
+						RequestScoped:  true,
+					})
+					closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+				} else {
+					closeOpenAIWSRoutingCapacityError(c, wsConn, cls.Status, cls.ErrType, "ws_no_available_account", cls.Message, "no available account")
+				}
 			}
 			return
 		}
@@ -2821,6 +2851,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				reqLog.Debug("openai.websocket_account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 				if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
 					reqLog.Warn("openai.websocket_profit_veto_attempts_exhausted", zap.Int("profit_veto_count", profitVetoCount))
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
 					closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
 					return
 				}
@@ -2831,7 +2862,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
+				closeOpenAIWSRoutingCapacityError(c, wsConn, http.StatusTooManyRequests, "rate_limit_error", gatewayConcurrencyLimitCode, "Concurrency limit exceeded for account, please retry later", "account is busy, please retry later")
 				return
 			}
 			fastReleaseFunc, fastAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(
@@ -2841,11 +2872,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			)
 			if err != nil {
 				reqLog.Warn("openai.websocket_account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+				service.MarkOpsStreamFailure(c, "api_error", "ws_account_slot_acquire_failed", "failed to acquire account concurrency slot", http.StatusInternalServerError)
 				closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "failed to acquire account concurrency slot")
 				return
 			}
 			if !fastAcquired {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
+				closeOpenAIWSRoutingCapacityError(c, wsConn, http.StatusTooManyRequests, "rate_limit_error", gatewayConcurrencyLimitCode, "Concurrency limit exceeded for account, please retry later", "account is busy, please retry later")
 				return
 			}
 			// 分组利润控制：WS 快速抢槽成功后终检，越线则释放
@@ -2858,6 +2890,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				reqLog.Debug("openai.websocket_account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 				if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
 					reqLog.Warn("openai.websocket_profit_veto_attempts_exhausted", zap.Int("profit_veto_count", profitVetoCount))
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
 					closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
 					return
 				}
@@ -3270,7 +3303,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 								zap.Int64("account_id", account.ID),
 								zap.Error(acquireErr),
 							)
-							closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "account is busy, please retry later")
+							closeOpenAIWSRoutingCapacityError(c, wsConn, http.StatusTooManyRequests, "rate_limit_error", gatewayConcurrencyLimitCode, "Concurrency limit exceeded for account, please retry later", "account is busy, please retry later")
 							return
 						}
 						currentAccountRelease = wrapReleaseOnDone(ctx, accountRelease)
@@ -3289,7 +3322,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					zap.Int64("account_id", account.ID),
 					zap.Error(err),
 				)
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "websocket ingress capacity lease lost; please reconnect")
+				closeOpenAIWSRoutingCapacityError(c, wsConn, http.StatusServiceUnavailable, "api_error", "ws_ingress_lease_lost", "websocket ingress capacity lease lost; please reconnect", "websocket ingress capacity lease lost; please reconnect")
 				return
 			}
 
@@ -3555,7 +3588,14 @@ func (h *OpenAIGatewayHandler) acquireImageGenerationSlot(c *gin.Context, stream
 // handleConcurrencyError handles concurrency-related acquire errors.
 func (h *OpenAIGatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotType string, streamStarted bool) {
 	status, errType, code, message := concurrencyErrorResponse(err, slotType)
-	h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, streamStarted, false)
+	countTowardsSLA := false
+	if slotType == "account" && status != statusClientClosedRequest {
+		if isAccountConcurrencyCapacityError(err) {
+			markOpsRoutingCapacityLimited(c)
+		}
+		countTowardsSLA = true
+	}
+	h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, streamStarted, countTowardsSLA)
 }
 
 func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
@@ -4009,6 +4049,12 @@ func closeOpenAIClientWS(conn *coderws.Conn, status coderws.StatusCode, reason s
 	}
 	_ = conn.Close(status, reason)
 	_ = conn.CloseNow()
+}
+
+func closeOpenAIWSRoutingCapacityError(c *gin.Context, conn *coderws.Conn, intendedStatus int, errType, errCode, opsMessage, closeReason string) {
+	markOpsRoutingCapacityLimited(c)
+	service.MarkOpsStreamFailure(c, errType, errCode, opsMessage, intendedStatus)
+	closeOpenAIClientWS(conn, coderws.StatusTryAgainLater, closeReason)
 }
 
 func openAIWSNextAttemptMessage(current, retryPayload []byte, retryCurrentTurn bool) ([]byte, bool) {
