@@ -312,13 +312,17 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
 // ResponsesContentPart is a typed content part in a Responses message.
 type ResponsesContentPart struct {
 	PromptCacheBreakpoint json.RawMessage `json:"prompt_cache_breakpoint,omitempty"`
-	Type                  string          `json:"type"` // "input_text" | "output_text" | "input_image" | "input_audio" | "input_file"
+	Type                  string          `json:"type"` // "input_text" | "output_text" | "input_image" | "input_audio" | "input_video_reference" | "input_file"
 	Text                  string          `json:"text,omitempty"`
 	ImageURL              string          `json:"image_url,omitempty"` // data URI for input_image
 	AudioURL              string          `json:"audio_url,omitempty"` // data URI for input_audio
 	InputAudio            *ChatInputAudio `json:"input_audio,omitempty"`
 
-	// input_file (and input_audio file reference) fields.
+	// input_video_reference fields.
+	Execution string `json:"execution,omitempty"` // "server" | "client"
+	VideoID   string `json:"video_id,omitempty"`
+
+	// input_file (and input_audio / input_video_reference file reference) fields.
 	Filename string `json:"filename,omitempty"`
 	FileData string `json:"file_data,omitempty"` // data URI
 	FileID   string `json:"file_id,omitempty"`
@@ -326,11 +330,12 @@ type ResponsesContentPart struct {
 
 // ResponsesTool describes a tool in the Responses API.
 type ResponsesTool struct {
-	Type        string          `json:"type"` // "function" | "custom" | "web_search" | "x_search" | "local_shell" etc.
+	Type        string          `json:"type"` // "function" | "custom" | "web_search" | "x_search" | "local_shell" | "video_read" etc.
 	Name        string          `json:"name,omitempty"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
 	Strict      *bool           `json:"strict,omitempty"`
+	Execution   string          `json:"execution,omitempty"` // e.g. "server" | "client" for video_read / tool_search
 
 	// type=namespace 的子工具列表（tools 与 children 二选一，语义相同）。
 	Tools    []ResponsesTool `json:"tools,omitempty"`

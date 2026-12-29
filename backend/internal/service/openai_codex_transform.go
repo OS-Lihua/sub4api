@@ -12,6 +12,7 @@ import (
 )
 
 var codexModelMap = map[string]string{
+	"gpt-6.3-astra":        "gpt-6.3-astra",
 	"gpt-6.1-sol":          "gpt-6.1-sol",
 	"gpt-6-sol":            "gpt-6-sol",
 	"gpt-6-luna":           "gpt-6-luna",
@@ -1715,6 +1716,10 @@ func filterCodexInput(input []any, preserveReferences bool) []any {
 }
 
 func normalizeCodexFilterCallID(itemType, id string, preserve bool) string {
+	switch strings.TrimSpace(itemType) {
+	case "video_read_call", "video_read_call_output":
+		return id
+	}
 	if preserve && len(id) <= codexCallIDMaxLength {
 		return id
 	}
@@ -1937,10 +1942,12 @@ func isCodexToolCallItemType(typ string) bool {
 		"tool_search_call",
 		"custom_tool_call",
 		"mcp_tool_call",
+		"video_read_call",
 		"function_call_output",
 		"mcp_tool_call_output",
 		"custom_tool_call_output",
-		"tool_search_output":
+		"tool_search_output",
+		"video_read_call_output":
 		return true
 	default:
 		return false

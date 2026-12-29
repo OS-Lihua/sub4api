@@ -31,7 +31,8 @@ func isCodexToolCallContextItemType(typ string) bool {
 		"local_shell_call",
 		"tool_search_call",
 		"custom_tool_call",
-		"mcp_tool_call":
+		"mcp_tool_call",
+		"video_read_call":
 		return true
 	default:
 		return false
@@ -43,7 +44,8 @@ func isCodexToolCallOutputItemType(typ string) bool {
 	case "function_call_output",
 		"tool_search_output",
 		"custom_tool_call_output",
-		"mcp_tool_call_output":
+		"mcp_tool_call_output",
+		"video_read_call_output":
 		return true
 	default:
 		return false

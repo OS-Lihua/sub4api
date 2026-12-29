@@ -195,7 +195,8 @@ func openAIWSMessageLikelyContainsToolCalls(message []byte) bool {
 	}
 	return bytes.Contains(message, []byte(`"tool_calls"`)) ||
 		bytes.Contains(message, []byte(`"tool_call"`)) ||
-		bytes.Contains(message, []byte(`"function_call"`))
+		bytes.Contains(message, []byte(`"function_call"`)) ||
+		bytes.Contains(message, []byte(`"video_read_call"`))
 }
 
 func parseOpenAIWSResponseUsageFromCompletedEvent(message []byte, usage *OpenAIUsage) {
@@ -409,6 +410,7 @@ func summarizeOpenAIWSInput(input any) string {
 	audioDataURLChars := 0
 	audioRemoteURLs := 0
 	audioFileIDs := 0
+	videoRefs := 0
 
 	recordAudioItem := func(item map[string]any) {
 		if audioURL := extractOpenAIWSImageURL(item["audio_url"]); audioURL != "" {
@@ -455,6 +457,8 @@ func summarizeOpenAIWSInput(input any) string {
 			imageRemoteURLs++
 		case "input_audio":
 			recordAudioItem(contentItem)
+		case "input_video_reference":
+			videoRefs++
 		}
 	}
 
@@ -499,6 +503,8 @@ func summarizeOpenAIWSInput(input any) string {
 			imageRemoteURLs++
 		case "input_audio":
 			recordAudioItem(inputItem)
+		case "input_video_reference":
+			videoRefs++
 		}
 	}
 
@@ -526,6 +532,9 @@ func summarizeOpenAIWSInput(input any) string {
 			audioRemoteURLs,
 			audioFileIDs,
 		)
+	}
+	if videoRefs > 0 {
+		summary += fmt.Sprintf(",video_refs=%d", videoRefs)
 	}
 	return summary
 }
