@@ -386,6 +386,28 @@ func convertChatContentPartsToResponses(parts []ChatContentPart) []ResponsesCont
 					ImageURL:              p.ImageURL.URL,
 				})
 			}
+		case "input_audio":
+			if audioURL := strings.TrimSpace(p.AudioURL); audioURL != "" && !isEmptyBase64DataURI(audioURL) {
+				responseParts = append(responseParts, ResponsesContentPart{
+					PromptCacheBreakpoint: p.PromptCacheBreakpoint,
+					Type:                  "input_audio",
+					AudioURL:              audioURL,
+				})
+			} else if p.InputAudio != nil {
+				if audioURL := BuildAudioDataURI(p.InputAudio.Data, p.InputAudio.Format); audioURL != "" {
+					responseParts = append(responseParts, ResponsesContentPart{
+						PromptCacheBreakpoint: p.PromptCacheBreakpoint,
+						Type:                  "input_audio",
+						AudioURL:              audioURL,
+					})
+				}
+			} else if fileID := strings.TrimSpace(p.FileID); fileID != "" {
+				responseParts = append(responseParts, ResponsesContentPart{
+					PromptCacheBreakpoint: p.PromptCacheBreakpoint,
+					Type:                  "input_audio",
+					FileID:                fileID,
+				})
+			}
 		case "file":
 			if p.File != nil && (p.File.FileData != "" || p.File.FileID != "") {
 				responseParts = append(responseParts, ResponsesContentPart{
@@ -415,6 +437,106 @@ func isEmptyBase64DataURI(raw string) bool {
 		return false
 	}
 	return strings.TrimSpace(strings.TrimPrefix(rest, "base64,")) == ""
+}
+
+// BuildAudioDataURI converts base64 audio data and a format/MIME hint into a
+// Codex Responses-compatible base64 data URI. If data is already a non-empty
+// data URI it is returned as-is; empty payloads return "".
+func BuildAudioDataURI(data, format string) string {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "data:") {
+		if isEmptyBase64DataURI(trimmed) {
+			return ""
+		}
+		return trimmed
+	}
+	return "data:" + audioFormatToMIME(format) + ";base64," + trimmed
+}
+
+func audioFormatToMIME(format string) string {
+	normalized := strings.ToLower(strings.TrimSpace(format))
+	normalized = strings.TrimPrefix(normalized, ".")
+	switch normalized {
+	case "", "wav", "wave", "audio/wav", "audio/wave", "audio/x-wav", "audio/vnd.wave":
+		return "audio/wav"
+	case "mp3", "mpeg", "audio/mp3", "audio/mpeg":
+		return "audio/mpeg"
+	case "mp4", "m4a", "audio/mp4", "audio/m4a", "audio/x-m4a":
+		return "audio/mp4"
+	case "webm", "audio/webm":
+		return "audio/webm"
+	case "ogg", "oga", "opus", "audio/ogg":
+		return "audio/ogg"
+	case "flac", "audio/flac":
+		return "audio/flac"
+	case "aac", "audio/aac":
+		return "audio/aac"
+	default:
+		if strings.Contains(normalized, "/") {
+			return normalized
+		}
+		return "audio/" + normalized
+	}
+}
+
+func parseAudioBase64DataURI(raw string) (data string, format string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(strings.ToLower(trimmed), "data:") {
+		return "", "", false
+	}
+	rest := trimmed[len("data:"):]
+	commaIdx := strings.Index(rest, ",")
+	if commaIdx < 0 {
+		return "", "", false
+	}
+	meta := rest[:commaIdx]
+	payload := strings.TrimSpace(rest[commaIdx+1:])
+	if payload == "" {
+		return "", "", false
+	}
+	metaParts := strings.Split(meta, ";")
+	hasBase64 := false
+	for _, token := range metaParts[1:] {
+		if strings.EqualFold(strings.TrimSpace(token), "base64") {
+			hasBase64 = true
+			break
+		}
+	}
+	if !hasBase64 {
+		return "", "", false
+	}
+	mime := strings.ToLower(strings.TrimSpace(metaParts[0]))
+	if mime != "" && !strings.HasPrefix(mime, "audio/") {
+		return "", "", false
+	}
+	return payload, audioMIMEToFormat(mime), true
+}
+
+func audioMIMEToFormat(mime string) string {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "", "audio/wav", "audio/wave", "audio/x-wav", "audio/vnd.wave":
+		return "wav"
+	case "audio/mpeg", "audio/mp3":
+		return "mp3"
+	case "audio/mp4", "audio/m4a", "audio/x-m4a":
+		return "mp4"
+	case "audio/webm":
+		return "webm"
+	case "audio/ogg":
+		return "ogg"
+	case "audio/flac":
+		return "flac"
+	case "audio/aac":
+		return "aac"
+	default:
+		if strings.HasPrefix(mime, "audio/") {
+			return strings.TrimPrefix(mime, "audio/")
+		}
+		return "wav"
+	}
 }
 
 func flattenChatContentParts(parts []ChatContentPart) string {

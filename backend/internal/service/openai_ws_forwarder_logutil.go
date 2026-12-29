@@ -405,6 +405,35 @@ func summarizeOpenAIWSInput(input any) string {
 	imageDataURLs := 0
 	imageDataURLChars := 0
 	imageRemoteURLs := 0
+	audioDataURLs := 0
+	audioDataURLChars := 0
+	audioRemoteURLs := 0
+	audioFileIDs := 0
+
+	recordAudioItem := func(item map[string]any) {
+		if audioURL := extractOpenAIWSImageURL(item["audio_url"]); audioURL != "" {
+			if strings.HasPrefix(strings.ToLower(audioURL), "data:audio/") {
+				audioDataURLs++
+				audioDataURLChars += len(audioURL)
+				return
+			}
+			audioRemoteURLs++
+			return
+		}
+		if inputAudio, ok := item["input_audio"].(map[string]any); ok {
+			if data, ok := inputAudio["data"].(string); ok {
+				data = strings.TrimSpace(data)
+				if data != "" {
+					audioDataURLs++
+					audioDataURLChars += len(data)
+					return
+				}
+			}
+		}
+		if fileID, ok := item["file_id"].(string); ok && strings.TrimSpace(fileID) != "" {
+			audioFileIDs++
+		}
+	}
 
 	handleContentItem := func(contentItem map[string]any) {
 		contentType, _ := contentItem["type"].(string)
@@ -424,12 +453,24 @@ func summarizeOpenAIWSInput(input any) string {
 				return
 			}
 			imageRemoteURLs++
+		case "input_audio":
+			recordAudioItem(contentItem)
 		}
 	}
 
 	handleInputItem := func(inputItem map[string]any) {
 		if content, ok := inputItem["content"].([]any); ok {
 			for _, rawContent := range content {
+				contentItem, ok := rawContent.(map[string]any)
+				if !ok {
+					continue
+				}
+				handleContentItem(contentItem)
+			}
+			return
+		}
+		if output, ok := inputItem["output"].([]any); ok {
+			for _, rawContent := range output {
 				contentItem, ok := rawContent.(map[string]any)
 				if !ok {
 					continue
@@ -456,6 +497,8 @@ func summarizeOpenAIWSInput(input any) string {
 				return
 			}
 			imageRemoteURLs++
+		case "input_audio":
+			recordAudioItem(inputItem)
 		}
 	}
 
@@ -467,7 +510,7 @@ func summarizeOpenAIWSInput(input any) string {
 		handleInputItem(inputItem)
 	}
 
-	return fmt.Sprintf(
+	summary := fmt.Sprintf(
 		"items=%d,text_chars=%d,image_data_urls=%d,image_data_url_chars=%d,image_remote_urls=%d",
 		itemCount,
 		textChars,
@@ -475,6 +518,16 @@ func summarizeOpenAIWSInput(input any) string {
 		imageDataURLChars,
 		imageRemoteURLs,
 	)
+	if audioDataURLs > 0 || audioRemoteURLs > 0 || audioFileIDs > 0 {
+		summary += fmt.Sprintf(
+			",audio_data_urls=%d,audio_data_url_chars=%d,audio_remote_urls=%d,audio_file_ids=%d",
+			audioDataURLs,
+			audioDataURLChars,
+			audioRemoteURLs,
+			audioFileIDs,
+		)
+	}
+	return summary
 }
 
 func dropOpenAIWSPayloadKey(payload map[string]any, key string, removed *[]string) {

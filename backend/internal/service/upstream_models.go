@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1427,7 +1428,7 @@ func normalizeCodexInputModalities(modalities []string) []string {
 	normalized := make([]string, 0, len(modalities))
 	for _, modality := range modalities {
 		modality = strings.ToLower(strings.TrimSpace(modality))
-		if modality != "text" && modality != "image" {
+		if modality != "text" && modality != "image" && modality != "audio" {
 			continue
 		}
 		if _, exists := seen[modality]; exists {
@@ -1437,6 +1438,40 @@ func normalizeCodexInputModalities(modalities []string) []string {
 		normalized = append(normalized, modality)
 	}
 	return normalized
+}
+
+func ensureCodexInputModalitiesInclude(existing []string, required ...string) []string {
+	base := normalizeCodexInputModalities(existing)
+	if len(base) == 0 {
+		return normalizeCodexInputModalities(required)
+	}
+	missing := false
+	for _, req := range required {
+		req = strings.ToLower(strings.TrimSpace(req))
+		if req != "" && !stringSliceContains(base, req) {
+			missing = true
+			break
+		}
+	}
+	if !missing {
+		return base
+	}
+	combined := make([]string, 0, len(required)+len(base))
+	combined = append(combined, required...)
+	combined = append(combined, base...)
+	return normalizeCodexInputModalities(combined)
+}
+
+func decodeCodexInputModalities(raw json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var modalities []string
+	if err := json.Unmarshal(trimmed, &modalities); err != nil {
+		return nil
+	}
+	return modalities
 }
 
 func extractUpstreamModelIDsWithSelector(body []byte, selectID func(upstreamModelEntry) string) ([]string, error) {

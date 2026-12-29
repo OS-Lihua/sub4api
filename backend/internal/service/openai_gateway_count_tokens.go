@@ -708,6 +708,10 @@ func estimateOpenAIInputTokensForInputItems(codec tokenizer.Codec, items []apico
 					if err := countText(estimateOpenAIInputImageText(part.ImageURL)); err != nil {
 						return 0, err
 					}
+				case "input_audio":
+					if err := countText(estimateOpenAIInputAudioText(part)); err != nil {
+						return 0, err
+					}
 				default:
 					if err := countText(part.Type); err != nil {
 						return 0, err
@@ -740,6 +744,21 @@ func estimateOpenAIInputImageText(imageURL string) string {
 		}
 	}
 	return trimmed
+}
+
+func estimateOpenAIInputAudioText(part apicompat.ResponsesContentPart) string {
+	if audioURL := strings.TrimSpace(part.AudioURL); audioURL != "" {
+		return estimateOpenAIInputImageText(audioURL)
+	}
+	if fileID := strings.TrimSpace(part.FileID); fileID != "" {
+		return fileID
+	}
+	if part.InputAudio != nil {
+		if format := strings.TrimSpace(part.InputAudio.Format); format != "" {
+			return "input_audio:" + format
+		}
+	}
+	return "input_audio"
 }
 
 func compactOpenAIInputTokensJSON(raw json.RawMessage) (string, error) {

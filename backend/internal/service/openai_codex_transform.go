@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/MACOS-DO/sub4api/internal/pkg/apicompat"
 	"github.com/MACOS-DO/sub4api/internal/pkg/openai"
 )
 
@@ -324,6 +325,10 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 			input = normalizedInput
 			result.Modified = true
 		}
+		if normalizedInput, modified := normalizeCodexInputAudioParts(input); modified {
+			input = normalizedInput
+			result.Modified = true
+		}
 		input = filterCodexInputWithOptions(input, codexInputFilterOptions{
 			PreserveReferences: needsToolContinuation,
 			PreserveCallIDs:    opts.PreserveToolCallIDs,
@@ -594,6 +599,135 @@ func normalizeCodexMessageContentText(input []any) ([]any, bool) {
 		return input, false
 	}
 	return normalized, true
+}
+
+// normalizeCodexInputAudioParts converts OpenAI SDK-style input_audio items
+// ({"type":"input_audio","input_audio":{"data":"...","format":"wav"}} or
+// {"type":"input_audio","audio_url":{"url":"..."}}) into Codex's wire format
+// ({"type":"input_audio","audio_url":"data:audio/...;base64,..."}). Native
+// Codex input_audio items carrying string audio_url or file_id pass untouched.
+func normalizeCodexInputAudioParts(input []any) ([]any, bool) {
+	if len(input) == 0 {
+		return input, false
+	}
+
+	modified := false
+	normalized := make([]any, 0, len(input))
+	for _, rawItem := range input {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			normalized = append(normalized, rawItem)
+			continue
+		}
+
+		if normalizedPart, partChanged := normalizeCodexInputAudioPart(item); partChanged {
+			normalized = append(normalized, normalizedPart)
+			modified = true
+			continue
+		}
+
+		var updatedItem map[string]any
+		ensureItemCopy := func() {
+			if updatedItem != nil {
+				return
+			}
+			updatedItem = make(map[string]any, len(item))
+			for k, v := range item {
+				updatedItem[k] = v
+			}
+		}
+
+		if parts, ok := item["content"].([]any); ok {
+			if updatedParts, partsChanged := normalizeCodexInputAudioSlice(parts); partsChanged {
+				ensureItemCopy()
+				updatedItem["content"] = updatedParts
+				modified = true
+			}
+		}
+		if outputParts, ok := item["output"].([]any); ok {
+			if updatedParts, partsChanged := normalizeCodexInputAudioSlice(outputParts); partsChanged {
+				ensureItemCopy()
+				updatedItem["output"] = updatedParts
+				modified = true
+			}
+		}
+
+		if updatedItem != nil {
+			normalized = append(normalized, updatedItem)
+			continue
+		}
+		normalized = append(normalized, rawItem)
+	}
+	if !modified {
+		return input, false
+	}
+	return normalized, true
+}
+
+func normalizeCodexInputAudioSlice(parts []any) ([]any, bool) {
+	var updated []any
+	for i, rawPart := range parts {
+		part, ok := rawPart.(map[string]any)
+		if !ok {
+			continue
+		}
+		normalizedPart, changed := normalizeCodexInputAudioPart(part)
+		if !changed {
+			continue
+		}
+		if updated == nil {
+			updated = make([]any, len(parts))
+			copy(updated, parts)
+		}
+		updated[i] = normalizedPart
+	}
+	if updated == nil {
+		return parts, false
+	}
+	return updated, true
+}
+
+func normalizeCodexInputAudioPart(part map[string]any) (map[string]any, bool) {
+	if strings.TrimSpace(firstNonEmptyString(part["type"])) != "input_audio" {
+		return part, false
+	}
+
+	if audioURLObj, ok := part["audio_url"].(map[string]any); ok {
+		if url := strings.TrimSpace(firstNonEmptyString(audioURLObj["url"])); url != "" {
+			cloned := make(map[string]any, len(part))
+			for k, v := range part {
+				cloned[k] = v
+			}
+			cloned["audio_url"] = url
+			return cloned, true
+		}
+	}
+
+	if strings.TrimSpace(firstNonEmptyString(part["audio_url"])) != "" ||
+		strings.TrimSpace(firstNonEmptyString(part["file_id"])) != "" {
+		return part, false
+	}
+
+	inputAudio, ok := part["input_audio"].(map[string]any)
+	if !ok {
+		return part, false
+	}
+	audioURL := apicompat.BuildAudioDataURI(
+		firstNonEmptyString(inputAudio["data"]),
+		firstNonEmptyString(inputAudio["format"]),
+	)
+	if audioURL == "" {
+		return part, false
+	}
+	cloned := make(map[string]any, len(part))
+	for k, v := range part {
+		if k == "input_audio" {
+			continue
+		}
+		cloned[k] = v
+	}
+	cloned["audio_url"] = audioURL
+	return cloned, true
 }
 
 func stringifyCodexContentText(value any) string {

@@ -1022,8 +1022,9 @@ func buildCodexModelsManifest(
 		}
 		if imageInputModels[modelID] {
 			// Apply the capability-derived modality after upstream metadata so
-			// a stale official Astra snapshot cannot downgrade the catalog.
-			descriptor.InputModalities = []string{"text", "image"}
+			// a stale official Astra snapshot cannot downgrade the catalog,
+			// while preserving additional upstream modalities such as audio.
+			descriptor.InputModalities = ensureCodexInputModalitiesInclude(descriptor.InputModalities, "text", "image")
 		}
 		if metadataModelID != modelID {
 			descriptor.DisplayName = modelID
@@ -2454,10 +2455,10 @@ func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll bool, ac
 		descriptor := newConfiguredCodexModelDescriptor(slug)
 		descriptor.SupportsSearchTool = shouldForwardOpenAIResponsesViaRawChatCompletions(account)
 		if accountCodexModelSupportsImageInput(account, slug) {
-			descriptor.InputModalities = []string{"text", "image"}
+			descriptor.InputModalities = ensureCodexInputModalitiesInclude(descriptor.InputModalities, "text", "image")
 		}
 		if forceOfficialImage {
-			descriptor.InputModalities = []string{"text", "image"}
+			descriptor.InputModalities = ensureCodexInputModalitiesInclude(descriptor.InputModalities, "text", "image")
 			descriptor.SupportsImageDetailOriginal = true
 		}
 		defaultBody, err := json.Marshal(descriptor)
@@ -2483,7 +2484,11 @@ func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll bool, ac
 			modelChanged = merged || modelChanged
 		}
 		if forceOfficialImage {
-			modalities, err := json.Marshal([]string{"text", "image"})
+			mergedModalities := ensureCodexInputModalitiesInclude(
+				decodeCodexInputModalities(model["input_modalities"]),
+				"text", "image",
+			)
+			modalities, err := json.Marshal(mergedModalities)
 			if err != nil {
 				return nil, fmt.Errorf("encode input modalities for model %q: %w", slug, err)
 			}

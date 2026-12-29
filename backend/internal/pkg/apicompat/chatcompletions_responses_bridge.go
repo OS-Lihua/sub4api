@@ -600,7 +600,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			pendingReasoning = ""
 			lastTurnReasoning = ""
 			continue
-		case "input_image":
+		case "input_image", "input_audio":
 			content, err := chatContentFromSingleResponsesPart(itemType, item)
 			if err != nil {
 				return nil, nil, err
@@ -1053,6 +1053,13 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 				Type:     "image_url",
 				ImageURL: &ChatImageURL{URL: imageURL},
 			})
+		case "input_audio":
+			audioPart, ok := responsesAudioPartToChatContentPart(part)
+			if !ok {
+				continue
+			}
+			hasNonText = true
+			chatParts = append(chatParts, audioPart)
 		}
 	}
 
@@ -1082,9 +1089,66 @@ func chatContentFromSingleResponsesPart(partType string, part map[string]json.Ra
 			Type:     "image_url",
 			ImageURL: &ChatImageURL{URL: imageURL},
 		}})
+	case "input_audio":
+		audioPart, ok := responsesAudioPartToChatContentPart(part)
+		if !ok {
+			return json.Marshal("")
+		}
+		return json.Marshal([]ChatContentPart{audioPart})
 	default:
 		return json.Marshal(rawString(part["text"]))
 	}
+}
+
+func responsesAudioPartToChatContentPart(part map[string]json.RawMessage) (ChatContentPart, bool) {
+	if rawInputAudio := bytesTrimSpace(part["input_audio"]); len(rawInputAudio) > 0 && string(rawInputAudio) != "null" {
+		var inputAudio ChatInputAudio
+		if err := json.Unmarshal(rawInputAudio, &inputAudio); err == nil {
+			inputAudio.Data = strings.TrimSpace(inputAudio.Data)
+			inputAudio.Format = strings.TrimSpace(inputAudio.Format)
+			if inputAudio.Data != "" && !isEmptyBase64DataURI(inputAudio.Data) {
+				if data, format, ok := parseAudioBase64DataURI(inputAudio.Data); ok {
+					if inputAudio.Format == "" {
+						inputAudio.Format = format
+					}
+					inputAudio.Data = data
+				}
+				return ChatContentPart{
+					Type:       "input_audio",
+					InputAudio: &inputAudio,
+				}, true
+			}
+		}
+	}
+
+	audioURL := strings.TrimSpace(rawString(part["audio_url"]))
+	if audioURL == "" {
+		audioURL = strings.TrimSpace(rawNestedString(part["audio_url"], "url"))
+	}
+	if audioURL != "" && !isEmptyBase64DataURI(audioURL) {
+		if data, format, ok := parseAudioBase64DataURI(audioURL); ok {
+			return ChatContentPart{
+				Type: "input_audio",
+				InputAudio: &ChatInputAudio{
+					Data:   data,
+					Format: format,
+				},
+			}, true
+		}
+		return ChatContentPart{
+			Type:     "input_audio",
+			AudioURL: audioURL,
+		}, true
+	}
+
+	if fileID := strings.TrimSpace(rawString(part["file_id"])); fileID != "" {
+		return ChatContentPart{
+			Type:   "input_audio",
+			FileID: fileID,
+		}, true
+	}
+
+	return ChatContentPart{}, false
 }
 
 // customToolInputSchema 是 custom/freeform 工具降级为 function 工具时的参数 schema。

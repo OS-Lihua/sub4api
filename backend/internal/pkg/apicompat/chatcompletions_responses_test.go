@@ -530,6 +530,88 @@ func TestChatCompletionsToResponses_EmptyFilePartSkipped(t *testing.T) {
 	assert.Equal(t, "input_text", parts[0].Type)
 }
 
+func TestChatCompletionsToResponses_InputAudioParts(t *testing.T) {
+	content := `[
+		{"type":"text","text":"Transcribe this"},
+		{"type":"input_audio","input_audio":{"data":"SUQzAw==","format":"mp3"}},
+		{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="},
+		{"type":"input_audio","file_id":"file_audio_1"},
+		{"type":"input_audio","input_audio":{"data":"   ","format":"wav"}},
+		{"type":"input_audio","audio_url":"data:audio/wav;base64,   "}
+	]`
+	req := &ChatCompletionsRequest{
+		Model: "gpt-6.3-astra",
+		Messages: []ChatMessage{
+			{Role: "user", Content: json.RawMessage(content)},
+		},
+	}
+	resp, err := ChatCompletionsToResponses(req)
+	require.NoError(t, err)
+
+	var items []ResponsesInputItem
+	require.NoError(t, json.Unmarshal(resp.Input, &items))
+	require.Len(t, items, 1)
+
+	var parts []ResponsesContentPart
+	require.NoError(t, json.Unmarshal(items[0].Content, &parts))
+	require.Len(t, parts, 4)
+	assert.Equal(t, "input_text", parts[0].Type)
+	assert.Equal(t, "Transcribe this", parts[0].Text)
+	assert.Equal(t, "input_audio", parts[1].Type)
+	assert.Equal(t, "data:audio/mpeg;base64,SUQzAw==", parts[1].AudioURL)
+	assert.Equal(t, "input_audio", parts[2].Type)
+	assert.Equal(t, "data:audio/wav;base64,UklGRg==", parts[2].AudioURL)
+	assert.Equal(t, "input_audio", parts[3].Type)
+	assert.Equal(t, "file_audio_1", parts[3].FileID)
+}
+
+func TestResponsesToChatCompletions_InputAudioParts(t *testing.T) {
+	body := []byte(`{
+		"model":"gpt-6.3-astra",
+		"input":[
+			{
+				"type":"message",
+				"role":"user",
+				"content":[
+					{"type":"input_text","text":"What is in this clip?"},
+					{"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="},
+					{"type":"input_audio","file_id":"file_audio_2"}
+				]
+			},
+			{
+				"type":"input_audio",
+				"audio_url":"data:audio/mpeg;base64,SUQzAw=="
+			}
+		]
+	}`)
+
+	var respReq ResponsesRequest
+	require.NoError(t, json.Unmarshal(body, &respReq))
+	chatReq, err := ResponsesToChatCompletionsRequest(&respReq)
+	require.NoError(t, err)
+	require.Len(t, chatReq.Messages, 2)
+
+	var firstParts []ChatContentPart
+	require.NoError(t, json.Unmarshal(chatReq.Messages[0].Content, &firstParts))
+	require.Len(t, firstParts, 3)
+	assert.Equal(t, "text", firstParts[0].Type)
+	assert.Equal(t, "What is in this clip?", firstParts[0].Text)
+	assert.Equal(t, "input_audio", firstParts[1].Type)
+	require.NotNil(t, firstParts[1].InputAudio)
+	assert.Equal(t, "UklGRg==", firstParts[1].InputAudio.Data)
+	assert.Equal(t, "wav", firstParts[1].InputAudio.Format)
+	assert.Equal(t, "input_audio", firstParts[2].Type)
+	assert.Equal(t, "file_audio_2", firstParts[2].FileID)
+
+	var secondParts []ChatContentPart
+	require.NoError(t, json.Unmarshal(chatReq.Messages[1].Content, &secondParts))
+	require.Len(t, secondParts, 1)
+	assert.Equal(t, "input_audio", secondParts[0].Type)
+	require.NotNil(t, secondParts[0].InputAudio)
+	assert.Equal(t, "SUQzAw==", secondParts[0].InputAudio.Data)
+	assert.Equal(t, "mp3", secondParts[0].InputAudio.Format)
+}
+
 func TestChatCompletionsToResponses_EmptyContentNeverNull(t *testing.T) {
 	// Regression for #2515: the upstream Responses API rejects an input item
 	// whose content field is JSON null. Any chat-completions message that
