@@ -2334,7 +2334,7 @@ func openAIRequestBodyMayContainEmptyBase64InputImage(body []byte) bool {
 }
 
 func openAIRequestBodyMayContainInputImageToken(body []byte) bool {
-	if bytes.Contains(body, []byte("input_image")) {
+	if bytes.Contains(body, []byte("input_image")) || bytes.Contains(body, []byte("input_audio")) {
 		return true
 	}
 	// JSON 字符串任意字符都可能被 unicode escape，遇到 \u 时交给 gjson 解码后的结构扫描兜底。
@@ -2357,7 +2357,11 @@ func openAIJSONValueMayContainEmptyBase64InputImage(value gjson.Result) bool {
 		return found
 	}
 	if value.IsObject() {
-		if strings.TrimSpace(value.Get("type").String()) == "input_image" && isEmptyBase64DataURI(value.Get("image_url").String()) {
+		partType := strings.TrimSpace(value.Get("type").String())
+		if partType == "input_image" && isEmptyBase64DataURI(value.Get("image_url").String()) {
+			return true
+		}
+		if partType == "input_audio" && isEmptyBase64DataURI(value.Get("audio_url").String()) {
 			return true
 		}
 		return openAIJSONValueMayContainEmptyBase64InputImage(value.Get("content"))
@@ -2459,11 +2463,16 @@ func shouldDropEmptyBase64InputImagePart(part any) bool {
 		return false
 	}
 	typeValue, _ := partMap["type"].(string)
-	if strings.TrimSpace(typeValue) != "input_image" {
+	switch strings.TrimSpace(typeValue) {
+	case "input_image":
+		imageURL, _ := partMap["image_url"].(string)
+		return isEmptyBase64DataURI(imageURL)
+	case "input_audio":
+		audioURL, _ := partMap["audio_url"].(string)
+		return isEmptyBase64DataURI(audioURL)
+	default:
 		return false
 	}
-	imageURL, _ := partMap["image_url"].(string)
-	return isEmptyBase64DataURI(imageURL)
 }
 
 func isEmptyBase64DataURI(raw string) bool {

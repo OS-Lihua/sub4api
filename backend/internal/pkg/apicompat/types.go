@@ -312,11 +312,13 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
 // ResponsesContentPart is a typed content part in a Responses message.
 type ResponsesContentPart struct {
 	PromptCacheBreakpoint json.RawMessage `json:"prompt_cache_breakpoint,omitempty"`
-	Type                  string          `json:"type"` // "input_text" | "output_text" | "input_image" | "input_file"
+	Type                  string          `json:"type"` // "input_text" | "output_text" | "input_image" | "input_audio" | "input_file"
 	Text                  string          `json:"text,omitempty"`
 	ImageURL              string          `json:"image_url,omitempty"` // data URI for input_image
+	AudioURL              string          `json:"audio_url,omitempty"` // data URI for input_audio
+	InputAudio            *ChatInputAudio `json:"input_audio,omitempty"`
 
-	// input_file fields.
+	// input_file (and input_audio file reference) fields.
 	Filename string `json:"filename,omitempty"`
 	FileData string `json:"file_data,omitempty"` // data URI
 	FileID   string `json:"file_id,omitempty"`
@@ -703,10 +705,19 @@ type ChatMessage struct {
 // ChatContentPart is a typed content part in a multi-modal message.
 type ChatContentPart struct {
 	PromptCacheBreakpoint json.RawMessage `json:"prompt_cache_breakpoint,omitempty"`
-	Type                  string          `json:"type"` // "text" | "image_url" | "file"
+	Type                  string          `json:"type"` // "text" | "image_url" | "input_audio" | "file"
 	Text                  string          `json:"text,omitempty"`
 	ImageURL              *ChatImageURL   `json:"image_url,omitempty"`
+	InputAudio            *ChatInputAudio `json:"input_audio,omitempty"`
+	AudioURL              string          `json:"audio_url,omitempty"`
+	FileID                string          `json:"file_id,omitempty"`
 	File                  *ChatFile       `json:"file,omitempty"`
+}
+
+// ChatInputAudio contains base64-encoded audio data and its format (e.g. "wav", "mp3").
+type ChatInputAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format,omitempty"`
 }
 
 // ChatImageURL contains the URL for an image content part.

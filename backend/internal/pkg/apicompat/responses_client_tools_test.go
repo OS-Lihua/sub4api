@@ -474,11 +474,13 @@ func TestAdaptResponsesClientTools_NormalizesCustomToolOutput(t *testing.T) {
 			output: []any{
 				map[string]any{"type": "input_text", "text": "ok"},
 				map[string]any{"type": "input_image", "image_url": "https://example.com/image.png"},
+				map[string]any{"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="},
 				map[string]any{"type": "input_file", "file_id": "file_123"},
 			},
 			wantOutput: []any{
 				map[string]any{"type": "input_text", "text": "ok"},
 				map[string]any{"type": "input_image", "image_url": "https://example.com/image.png"},
+				map[string]any{"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="},
 				map[string]any{"type": "input_file", "file_id": "file_123"},
 			},
 		},
