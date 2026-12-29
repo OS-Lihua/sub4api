@@ -12,15 +12,14 @@ func TestDefaultModelsIncludeBareGPT56Alias(t *testing.T) {
 
 func TestDefaultModelsIncludeGPT6Astra(t *testing.T) {
 	require.Contains(t, DefaultModelIDs(), "gpt-6-astra")
+	require.Contains(t, DefaultModelIDs(), "gpt-6.3-astra")
 	require.Contains(t, DefaultModelIDs(), "gpt-6")
-	var displayName string
+	displayNames := make(map[string]string, len(DefaultModels))
 	for _, model := range DefaultModels {
-		if model.ID == "gpt-6-astra" {
-			displayName = model.DisplayName
-			break
-		}
+		displayNames[model.ID] = model.DisplayName
 	}
-	require.Equal(t, "GPT-6 Astra", displayName)
+	require.Equal(t, "GPT-6 Astra", displayNames["gpt-6-astra"])
+	require.Equal(t, "GPT-6.3 Astra", displayNames["gpt-6.3-astra"])
 }
 
 func TestDefaultModelsIncludeGPTImage25(t *testing.T) {
