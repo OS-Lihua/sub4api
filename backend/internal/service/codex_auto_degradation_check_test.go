@@ -214,10 +214,11 @@ func enabledDegradationSettings() map[string]string {
 
 func activeOpenAIOAuthAccount(id int64) *Account {
 	return &Account{
-		ID:       id,
-		Platform: PlatformOpenAI,
-		Type:     AccountTypeOAuth,
-		Status:   StatusActive,
+		ID:          id,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
 	}
 }
 
@@ -238,6 +239,11 @@ func TestCodexAutoDegradationCheckSettingsDefaults(t *testing.T) {
 	require.Equal(t, 10, settings.IntervalMinutes)
 	require.Equal(t, 30, settings.BlockMinutes)
 	require.Equal(t, []string{"gpt-6.1-sol"}, settings.Models)
+	require.Equal(t, CodexDegradationProbeModeLightweight, settings.ProbeMode)
+	require.Equal(t, []string{CodexDegradationProbeModeLightweight}, settings.ProbeModes)
+	require.True(t, settings.CircuitBreakerEnabled)
+	require.False(t, settings.AutoRecoverEnabled)
+	require.True(t, settings.RecoveryVerifyQuestion)
 	require.True(t, settings.PassiveEnabled, "passive dual-signal detection must be ON by default (zero upstream probe traffic)")
 	require.Equal(t, 3, settings.PassiveThreshold)
 	require.True(t, settings.PassiveBlockEnabled)
@@ -254,13 +260,18 @@ func TestCodexAutoDegradationCheckSettingsRoundTrip(t *testing.T) {
 	ctx := context.Background()
 
 	want := &CodexAutoDegradationCheckSettings{
-		Enabled:             true,
-		IntervalMinutes:     7,
-		BlockMinutes:        45,
-		Models:              []string{"gpt-6.1-sol"},
-		PassiveEnabled:      true,
-		PassiveThreshold:    5,
-		PassiveBlockEnabled: false,
+		Enabled:                true,
+		IntervalMinutes:        7,
+		BlockMinutes:           45,
+		Models:                 []string{"gpt-6.1-sol"},
+		ProbeMode:              CodexDegradationProbeModeLightweight,
+		ProbeModes:             []string{CodexDegradationProbeModeLightweight, CodexDegradationProbeModeAudio, CodexDegradationProbeModeDubias},
+		CircuitBreakerEnabled:  true,
+		AutoRecoverEnabled:     true,
+		RecoveryVerifyQuestion: false,
+		PassiveEnabled:         true,
+		PassiveThreshold:       5,
+		PassiveBlockEnabled:    false,
 	}
 	updates, err := settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: want})
 	require.NoError(t, err)
@@ -290,19 +301,40 @@ func TestCodexAutoDegradationCheckSettingsValidation(t *testing.T) {
 	ctx := context.Background()
 
 	valid := &CodexAutoDegradationCheckSettings{
-		Enabled:             true,
-		IntervalMinutes:     10,
-		BlockMinutes:        30,
-		Models:              []string{"gpt-6.1-sol"},
-		PassiveEnabled:      true,
-		PassiveThreshold:    3,
-		PassiveBlockEnabled: true,
+		Enabled:                true,
+		IntervalMinutes:        10,
+		BlockMinutes:           30,
+		Models:                 []string{"gpt-6.1-sol"},
+		ProbeMode:              CodexDegradationProbeModeLightweight,
+		ProbeModes:             []string{CodexDegradationProbeModeLightweight, CodexDegradationProbeModeDubias},
+		CircuitBreakerEnabled:  true,
+		AutoRecoverEnabled:     true,
+		RecoveryVerifyQuestion: true,
+		PassiveEnabled:         true,
+		PassiveThreshold:       3,
+		PassiveBlockEnabled:    true,
 	}
 	require.NoError(t, ValidateCodexAutoDegradationCheckSettings(valid))
 
+	badProbeMode := *valid
+	badProbeMode.ProbeModes = nil
+	badProbeMode.ProbeMode = "invalid_mode"
+	_, err := settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: &badProbeMode})
+	require.ErrorContains(t, err, "probe_mode must be lightweight, audio, or dubias")
+
+	emptyProbeModes := *valid
+	emptyProbeModes.ProbeModes = []string{}
+	_, err = settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: &emptyProbeModes})
+	require.ErrorContains(t, err, "probe_modes must not be empty")
+
+	dupProbeModes := *valid
+	dupProbeModes.ProbeModes = []string{"audio", "audio"}
+	_, err = settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: &dupProbeModes})
+	require.ErrorContains(t, err, "duplicate probe mode")
+
 	badPassiveZero := *valid
 	badPassiveZero.PassiveThreshold = 0
-	_, err := settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: &badPassiveZero})
+	_, err = settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: &badPassiveZero})
 	require.ErrorContains(t, err, "passive_threshold must be between 1 and 20")
 
 	badPassiveHigh := *valid
@@ -392,28 +424,29 @@ func TestCodexAutoDegradationCheckDegradedBlocksAndRechecksAfterBlock(t *testing
 
 	require.Len(t, repo.setCalls, 1)
 	first := repo.setCalls[0]
-	require.Equal(t, base.Add(30*time.Minute), first.until)
+	require.Equal(t, base.Add(45*time.Minute), first.until, "circuit breaker adds 15m protection grace beyond 30m recheck")
 	require.True(t, IsCodexAutoDegradationCheckReason(first.reason), "block reason must carry the feature marker")
 	require.Equal(t, account.ID, first.accountID)
 	require.Empty(t, repo.clearCalls)
 
 	state := repo.storedState(t, account.ID)
 	require.Equal(t, "degraded", state.Status)
-	require.Equal(t, base.Add(30*time.Minute), state.NextCheckAt, "re-test exactly after the block expires")
+	require.True(t, state.CircuitOpen)
+	require.Equal(t, base.Add(30*time.Minute), state.NextCheckAt, "re-test exactly at block_minutes while still protected by circuit lease")
 	require.NotNil(t, state.BlockedUntil)
-	require.Equal(t, base.Add(30*time.Minute), *state.BlockedUntil)
+	require.Equal(t, base.Add(45*time.Minute), *state.BlockedUntil)
 
-	// 封锁到点后复查：仍然降级 → 封锁续期 30 分钟，next_check_at 再推 30 分钟。
+	// 复检时刻到点（30 分钟，此时租约 45 分钟尚未过期，无任何业务流量泄漏）：仍然降级 → 续期至 60m+15m=75m，next_check_at 推进到 60m。
 	now = base.Add(30 * time.Minute)
 	require.NoError(t, svc.runAccountCheck(context.Background(), account.ID, settings))
 
 	require.Len(t, repo.setCalls, 2)
 	second := repo.setCalls[1]
-	require.Equal(t, base.Add(60*time.Minute), second.until)
+	require.Equal(t, base.Add(75*time.Minute), second.until)
 	require.True(t, IsCodexAutoDegradationCheckReason(second.reason))
 	repo.mu.Lock()
 	require.NotNil(t, account.TempUnschedulableUntil)
-	require.Equal(t, base.Add(60*time.Minute), *account.TempUnschedulableUntil, "block must be extended while still degraded")
+	require.Equal(t, base.Add(75*time.Minute), *account.TempUnschedulableUntil, "block must be extended while still degraded")
 	repo.mu.Unlock()
 
 	state = repo.storedState(t, account.ID)
@@ -648,7 +681,15 @@ func TestCodexAutoDegradationCheckPersistsProbeEvidence(t *testing.T) {
 	}}
 	svc := newCodexDegradationTestService(repo, probe, enabledDegradationSettings())
 	svc.now = func() time.Time { return base }
-	settings := &CodexAutoDegradationCheckSettings{Enabled: true, IntervalMinutes: 10, BlockMinutes: 30, Models: models}
+	settings := &CodexAutoDegradationCheckSettings{
+		Enabled:               true,
+		IntervalMinutes:       10,
+		BlockMinutes:          30,
+		Models:                models,
+		ProbeMode:             CodexDegradationProbeModeDubias,
+		CircuitBreakerEnabled: true,
+		AutoRecoverEnabled:    false,
+	}
 	require.NoError(t, svc.runAccountCheck(context.Background(), account.ID, settings))
 
 	// Assert the persisted JSON contract, including absence of invented predictions.
@@ -725,4 +766,166 @@ func TestCodexAutoDegradationCheckStopIsIdempotent(t *testing.T) {
 		svc.Stop()
 		svc.Stop()
 	})
+}
+
+func TestCodexAutoDegradationCheckSkipsRateLimitedPausedShadowAndForeignBlocked(t *testing.T) {
+	base := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+
+	healthy := activeOpenAIOAuthAccount(1)
+
+	rateLimited := activeOpenAIOAuthAccount(2)
+	rlUntil := base.Add(10 * time.Minute)
+	rateLimited.RateLimitResetAt = &rlUntil
+
+	overloaded := activeOpenAIOAuthAccount(3)
+	ovUntil := base.Add(5 * time.Minute)
+	overloaded.OverloadUntil = &ovUntil
+
+	paused := activeOpenAIOAuthAccount(4)
+	paused.Schedulable = false
+
+	parentID := int64(1)
+	shadow := activeOpenAIOAuthAccount(5)
+	shadow.ParentAccountID = &parentID
+
+	foreignBlocked := activeOpenAIOAuthAccount(6)
+	fbUntil := base.Add(20 * time.Minute)
+	foreignBlocked.TempUnschedulableUntil = &fbUntil
+	foreignBlocked.TempUnschedulableReason = `{"source":"temp_unschedulable_rule","status_code":503}`
+
+	repo := newCodexDegradationRepoStub(healthy, rateLimited, overloaded, paused, shadow, foreignBlocked)
+	repo.dueAccounts = []Account{*healthy, *rateLimited, *overloaded, *paused, *shadow, *foreignBlocked}
+	probe := fixedVerdict("normal")
+	svc := newCodexDegradationTestService(repo, probe, enabledDegradationSettings())
+	svc.now = func() time.Time { return base }
+
+	require.NoError(t, svc.RunDue(context.Background()))
+	require.Equal(t, []int64{1}, probe.probedIDs(), "only healthy non-rate-limited schedulable non-shadow accounts may be polled")
+}
+
+func TestCodexAutoDegradationCircuitBreakerHoldsOnTransientFailureAndRestartsOnRecovery(t *testing.T) {
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	now := base
+
+	account := activeOpenAIOAuthAccount(10)
+	account.Extra = map[string]any{
+		CodexPassiveDegradationExtraKey: &CodexPassiveDegradationState{
+			Status:              "degraded",
+			ConsecutiveDegraded: 3,
+			Threshold:           3,
+			ObservedAt:          base.Add(-30 * time.Minute),
+		},
+	}
+	repo := newCodexDegradationRepoStub(account)
+
+	currentVerdict := "degraded"
+	probe := &codexDegradationProbeStub{
+		next: func(_ int64, _ string) (CodexDiagnosticVerdict, error) {
+			return CodexDiagnosticVerdict{Status: currentVerdict, PredictedModel: "luna"}, nil
+		},
+	}
+	svc := newCodexDegradationTestService(repo, probe, map[string]string{
+		SettingKeyCodexAutoDegradationCheck: `{"enabled":true,"interval_minutes":10,"block_minutes":30,"models":["gpt-6.3-astra"],"probe_mode":"lightweight","circuit_breaker_enabled":true,"auto_recover_enabled":true,"recovery_verify_question":true}`,
+	})
+	svc.now = func() time.Time { return now }
+
+	// Step 1: initial poll detects degradation -> trips circuit breaker (recheck=T+30m, lease=T+45m)
+	repo.dueAccounts = []Account{*account}
+	require.NoError(t, svc.RunDue(context.Background()))
+	repo.mu.Lock()
+	require.NotNil(t, account.TempUnschedulableUntil)
+	require.Equal(t, base.Add(45*time.Minute), *account.TempUnschedulableUntil)
+	repo.mu.Unlock()
+	require.Equal(t, base.Add(30*time.Minute), repo.storedState(t, account.ID).NextCheckAt)
+	require.True(t, repo.storedState(t, account.ID).CircuitOpen)
+
+	// Step 2: T+30m Half-Open probe encounters transient network failure -> extends lease to T+50m, retries at T+35m (no traffic leak!)
+	now = base.Add(30 * time.Minute)
+	currentVerdict = "failed"
+	repo.dueAccounts = []Account{*account}
+	require.NoError(t, svc.RunDue(context.Background()))
+	require.Empty(t, repo.clearCalls, "transient failure must NEVER open circuit back to live traffic")
+	repo.mu.Lock()
+	require.NotNil(t, account.TempUnschedulableUntil)
+	require.Equal(t, base.Add(50*time.Minute), *account.TempUnschedulableUntil)
+	repo.mu.Unlock()
+	require.Equal(t, base.Add(35*time.Minute), repo.storedState(t, account.ID).NextCheckAt)
+
+	// Step 3: T+35m Half-Open probe passes -> clears TempUnschedulable, resets passive streak, auto-restarts scheduling!
+	now = base.Add(35 * time.Minute)
+	currentVerdict = "normal"
+	repo.dueAccounts = []Account{*account}
+	require.NoError(t, svc.RunDue(context.Background()))
+	require.Equal(t, []int64{account.ID}, repo.clearCalls)
+	repo.mu.Lock()
+	require.Nil(t, account.TempUnschedulableUntil)
+	passiveState := decodeCodexPassiveDegradationState(account.Extra)
+	repo.mu.Unlock()
+	require.False(t, repo.storedState(t, account.ID).CircuitOpen)
+	require.NotNil(t, repo.storedState(t, account.ID).RecoveredAt)
+	require.NotNil(t, passiveState)
+	require.Equal(t, "normal", passiveState.Status)
+	require.Equal(t, 0, passiveState.ConsecutiveDegraded)
+}
+
+func TestCodexAutoDegradationIndependentStartStopToggles(t *testing.T) {
+	base := time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC)
+
+	healthy := activeOpenAIOAuthAccount(1)
+	tripped := activeOpenAIOAuthAccount(2)
+	holdUntil := base.Add(15 * time.Minute)
+	tripped.TempUnschedulableUntil = &holdUntil
+	tripped.TempUnschedulableReason = `{"source":"passive_degradation_check","status":"degraded","until_unix":1800000000}`
+
+	// AutoRecoverEnabled=true while Enabled=false: ONLY probes tripped accounts and auto-restarts them; never polls healthy accounts
+	repo := newCodexDegradationRepoStub(healthy, tripped)
+	repo.dueAccounts = []Account{*healthy, *tripped}
+	probe := fixedVerdict("normal")
+	svc := newCodexDegradationTestService(repo, probe, map[string]string{
+		SettingKeyCodexAutoDegradationCheck: `{"enabled":false,"auto_recover_enabled":true,"circuit_breaker_enabled":true,"interval_minutes":10,"block_minutes":30,"models":["gpt-6.3-astra"]}`,
+	})
+	svc.now = func() time.Time { return base }
+
+	require.NoError(t, svc.RunDue(context.Background()))
+	require.Equal(t, []int64{2}, probe.probedIDs(), "recovery-only mode must skip healthy accounts and probe tripped accounts")
+	require.Equal(t, []int64{2}, repo.clearCalls, "tripped account must auto-restart once probe passes")
+
+	// CircuitBreakerEnabled=false: active poll records degraded status without calling SetTempUnschedulable
+	healthy2 := activeOpenAIOAuthAccount(3)
+	repoNoCB := newCodexDegradationRepoStub(healthy2)
+	repoNoCB.dueAccounts = []Account{*healthy2}
+	probeDeg := fixedVerdict("degraded")
+	svcNoCB := newCodexDegradationTestService(repoNoCB, probeDeg, map[string]string{
+		SettingKeyCodexAutoDegradationCheck: `{"enabled":true,"auto_recover_enabled":false,"circuit_breaker_enabled":false,"interval_minutes":10,"block_minutes":30,"models":["gpt-6.3-astra"]}`,
+	})
+	svcNoCB.now = func() time.Time { return base }
+
+	require.NoError(t, svcNoCB.RunDue(context.Background()))
+	require.Equal(t, []int64{3}, probeDeg.probedIDs())
+	require.Empty(t, repoNoCB.setCalls, "disabling circuit_breaker_enabled must prevent automatic blocking")
+	require.Equal(t, "degraded", repoNoCB.storedState(t, 3).Status)
+}
+
+func TestCodexAutoDegradationDefersHealthyPollWhenPassiveTrafficRecentlyVerifiedNormal(t *testing.T) {
+	base := time.Date(2026, 12, 30, 15, 0, 0, 0, time.UTC)
+	recentAt := base.Add(-3 * time.Minute)
+	account := activeOpenAIOAuthAccount(21)
+	account.Extra = map[string]any{
+		CodexPassiveDegradationExtraKey: &CodexPassiveDegradationState{
+			Status:              "normal",
+			ConsecutiveDegraded: 0,
+			ObservedAt:          recentAt,
+		},
+	}
+	repo := newCodexDegradationRepoStub(account)
+	repo.dueAccounts = []Account{*account}
+	probe := fixedVerdict("degraded")
+	svc := newCodexDegradationTestService(repo, probe, enabledDegradationSettings())
+	svc.now = func() time.Time { return base }
+
+	require.NoError(t, svc.RunDue(context.Background()))
+	require.Equal(t, 0, probe.callCount(), "recent passive normal observation within interval must skip redundant active probe")
+	state := repo.storedState(t, account.ID)
+	require.Equal(t, "normal", state.Status)
+	require.Equal(t, recentAt.Add(10*time.Minute), state.NextCheckAt)
 }

@@ -29,12 +29,19 @@ export interface PlatformQuotaLimits {
   monthly: number | null
 }
 
-/** 自动降智检测与实时被动降智检测配置（interval/block 单位为分钟） */
+export type CodexDegradationProbeMode = "lightweight" | "audio" | "dubias";
+
+/** 自动降智轮询、自动熔断自愈与实时被动降智检测配置（interval/block 单位为分钟） */
 export interface CodexAutoDegradationCheckSettings {
   enabled: boolean;
   interval_minutes: number;
   block_minutes: number;
   models: string[];
+  probe_mode: CodexDegradationProbeMode;
+  probe_modes: CodexDegradationProbeMode[];
+  circuit_breaker_enabled: boolean;
+  auto_recover_enabled: boolean;
+  recovery_verify_question: boolean;
   passive_enabled: boolean;
   passive_threshold: number;
   passive_block_enabled: boolean;

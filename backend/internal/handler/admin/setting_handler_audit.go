@@ -900,6 +900,11 @@ func equalCodexAutoDegradationCheckSettings(before, after *service.CodexAutoDegr
 	if before.Enabled != after.Enabled ||
 		before.IntervalMinutes != after.IntervalMinutes ||
 		before.BlockMinutes != after.BlockMinutes ||
+		before.ProbeMode != after.ProbeMode ||
+		!equalStringSlice(before.ProbeModes, after.ProbeModes) ||
+		before.CircuitBreakerEnabled != after.CircuitBreakerEnabled ||
+		before.AutoRecoverEnabled != after.AutoRecoverEnabled ||
+		before.RecoveryVerifyQuestion != after.RecoveryVerifyQuestion ||
 		before.PassiveEnabled != after.PassiveEnabled ||
 		before.PassiveThreshold != after.PassiveThreshold ||
 		before.PassiveBlockEnabled != after.PassiveBlockEnabled {

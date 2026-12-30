@@ -90,18 +90,20 @@ type CodexPassiveDegradationState struct {
 }
 
 type codexPassiveDegradationReasonPayload struct {
-	Source               string   `json:"source"`
-	Status               string   `json:"status"`
-	Model                string   `json:"model"`
-	Reason               string   `json:"reason"`
-	Detail               string   `json:"detail"`
-	Transport            string   `json:"transport"`
-	ConsecutiveDegraded  int      `json:"consecutive_degraded"`
-	Threshold            int      `json:"threshold"`
-	ObservedTopP         *float64 `json:"observed_top_p,omitempty"`
-	SafetyBuffering      *bool    `json:"safety_buffering_enabled"`
-	UntilUnix            int64    `json:"until_unix"`
-	ErrorMessage         string   `json:"error_message"`
+	Source              string   `json:"source"`
+	Status              string   `json:"status"`
+	CircuitOpen         bool     `json:"circuit_open,omitempty"`
+	RecheckAtUnix       int64    `json:"recheck_at_unix,omitempty"`
+	Model               string   `json:"model"`
+	Reason              string   `json:"reason"`
+	Detail              string   `json:"detail"`
+	Transport           string   `json:"transport"`
+	ConsecutiveDegraded int      `json:"consecutive_degraded"`
+	Threshold           int      `json:"threshold"`
+	ObservedTopP        *float64 `json:"observed_top_p,omitempty"`
+	SafetyBuffering     *bool    `json:"safety_buffering_enabled"`
+	UntilUnix           int64    `json:"until_unix"`
+	ErrorMessage        string   `json:"error_message"`
 }
 
 func hasCodexModelToken(norm, token string) bool {
@@ -366,11 +368,23 @@ func decodeCodexPassiveDegradationState(extra map[string]any) *CodexPassiveDegra
 	return &state
 }
 
-func buildCodexPassiveDegradationReason(obs *CodexPassiveDegradationObservation, consecutive, threshold int, until time.Time) string {
+func buildCodexPassiveDegradationReason(
+	obs *CodexPassiveDegradationObservation,
+	consecutive, threshold int,
+	until time.Time,
+	recheckAt time.Time,
+	circuitOpen bool,
+) string {
 	message := fmt.Sprintf("passive degradation (%s, %d/%d): %s", obs.Model, consecutive, threshold, obs.Reason)
+	var recheckUnix int64
+	if !recheckAt.IsZero() {
+		recheckUnix = recheckAt.UTC().Unix()
+	}
 	payload := codexPassiveDegradationReasonPayload{
 		Source:              CodexPassiveDegradationReasonSource,
 		Status:              codexAutoDegradationStatusDegraded,
+		CircuitOpen:         circuitOpen,
+		RecheckAtUnix:       recheckUnix,
 		Model:               obs.Model,
 		Reason:              obs.Reason,
 		Detail:              obs.Detail,
@@ -396,8 +410,9 @@ func IsCodexPassiveDegradationReason(rawReason string) bool {
 }
 
 type codexPassiveAccountEntry struct {
-	state           CodexPassiveDegradationState
-	lastPersistedAt time.Time
+	state             CodexPassiveDegradationState
+	lastPersistedAt   time.Time
+	sawPersistedBlock bool
 }
 
 type codexPassiveDegradationTracker struct {
@@ -414,12 +429,23 @@ func newCodexPassiveDegradationTracker() *codexPassiveDegradationTracker {
 }
 
 type codexPassiveTransition struct {
-	state          CodexPassiveDegradationState
-	shouldPersist  bool
-	shouldBlock    bool
-	blockUntil     time.Time
-	blockReason    string
-	shouldUnblock  bool
+	state           CodexPassiveDegradationState
+	shouldPersist   bool
+	shouldBlock     bool
+	circuitOpen     bool
+	recheckAt       time.Time
+	blockUntil      time.Time
+	blockReason     string
+	shouldUnblock   bool
+}
+
+func (t *codexPassiveDegradationTracker) resetAccount(accountID int64) {
+	if t == nil || accountID <= 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.entries, accountID)
 }
 
 func (t *codexPassiveDegradationTracker) record(
@@ -443,14 +469,27 @@ func (t *codexPassiveDegradationTracker) record(
 	if blockMinutes < 1 {
 		blockMinutes = codexAutoDegradationCheckDefaultBlockMinutes
 	}
+	blockDuration := time.Duration(blockMinutes) * time.Minute
 
+	hasPersistedOwnBlock := account.TempUnschedulableUntil != nil && IsCodexDegradationBlockReason(account.TempUnschedulableReason)
 	entry, exists := t.entries[account.ID]
 	if !exists {
 		entry = &codexPassiveAccountEntry{}
 		if prev := decodeCodexPassiveDegradationState(account.Extra); prev != nil {
 			entry.state = *prev
 		}
+		entry.sawPersistedBlock = hasPersistedOwnBlock
 		t.entries[account.ID] = entry
+	} else {
+		if hasPersistedOwnBlock {
+			entry.sawPersistedBlock = true
+		} else if entry.sawPersistedBlock && entry.state.BlockedUntil != nil {
+			// 封锁曾落库生效后被主动探针恢复或管理员手动解除，同步清零内存中的历史连续计数与封锁时间戳。
+			entry.state.Status = codexAutoDegradationStatusNormal
+			entry.state.ConsecutiveDegraded = 0
+			entry.state.BlockedUntil = nil
+			entry.sawPersistedBlock = false
+		}
 	}
 
 	prevStatus := entry.state.Status
@@ -470,29 +509,46 @@ func (t *codexPassiveDegradationTracker) record(
 	entry.state.SafetyBufferingFasterModel = obs.SafetyBufferingFasterModel
 	entry.state.ObservedTopP = obs.ObservedTopP
 
+	canBlock := settings.CircuitBreakerEnabled && settings.PassiveBlockEnabled
+	circuitLatchActive := settings.CircuitBreakerEnabled && settings.AutoRecoverEnabled
+
 	if obs.Degraded {
 		entry.state.Status = codexAutoDegradationStatusDegraded
 		entry.state.ConsecutiveDegraded++
 		tr.shouldPersist = true
-		if settings.PassiveBlockEnabled && entry.state.ConsecutiveDegraded >= threshold {
+		if canBlock && entry.state.ConsecutiveDegraded >= threshold {
 			if entry.state.BlockedUntil == nil || !now.Before(*entry.state.BlockedUntil) {
-				until := now.Add(time.Duration(blockMinutes) * time.Minute)
+				recheckAt := now.Add(blockDuration)
+				until := recheckAt
+				if circuitLatchActive {
+					until = recheckAt.Add(codexDegradationCircuitLeaseGrace(blockDuration))
+				}
 				entry.state.BlockedUntil = &until
+				entry.sawPersistedBlock = hasPersistedOwnBlock
 				tr.shouldBlock = true
+				tr.circuitOpen = circuitLatchActive
+				tr.recheckAt = recheckAt
 				tr.blockUntil = until
-				tr.blockReason = buildCodexPassiveDegradationReason(obs, entry.state.ConsecutiveDegraded, threshold, until)
+				tr.blockReason = buildCodexPassiveDegradationReason(obs, entry.state.ConsecutiveDegraded, threshold, until, recheckAt, circuitLatchActive)
 			}
 		}
 	} else {
 		entry.state.Status = codexAutoDegradationStatusNormal
 		entry.state.ConsecutiveDegraded = 0
 		entry.state.BlockedUntil = nil
+		entry.sawPersistedBlock = false
 		stateChanged := prevStatus != codexAutoDegradationStatusNormal || prevConsecutive > 0 || prevBlockedUntil != nil
 		if stateChanged || entry.lastPersistedAt.IsZero() || now.Sub(entry.lastPersistedAt) >= codexPassiveHealthyPersistMinInterval {
 			tr.shouldPersist = true
 		}
+		// 对齐 vm2api：当启用了熔断自动复检（circuitLatchActive）且账号已处于熔断停调期时，
+		// 在途残余被动请求返回 normal 仅打断连续计数，交由主动恢复探针双测确认后再解封重启；
+		// 未启用主动自动复检时则保留被动直接解封兜底。
 		if account.TempUnschedulableUntil != nil && IsCodexPassiveDegradationReason(account.TempUnschedulableReason) {
-			tr.shouldUnblock = true
+			hasActiveHold := now.Before(*account.TempUnschedulableUntil)
+			if !circuitLatchActive || !hasActiveHold {
+				tr.shouldUnblock = true
+			}
 		}
 	}
 
@@ -510,6 +566,14 @@ func (s *OpenAIGatewayService) getCodexPassiveDegradationTracker() *codexPassive
 		}
 	})
 	return s.codexPassiveDegradation
+}
+
+// ResetCodexPassiveDegradationAccount 清零指定账号的进程内被动降智计数（供主动恢复或手动恢复同步调用）。
+func (s *OpenAIGatewayService) ResetCodexPassiveDegradationAccount(accountID int64) {
+	if s == nil || accountID <= 0 || s.codexPassiveDegradation == nil {
+		return
+	}
+	s.codexPassiveDegradation.resetAccount(accountID)
 }
 
 // observeCodexPassiveDegradation 在 Codex 2xx 轮次完成后执行零额外请求的被动双信号降智检测。
@@ -591,10 +655,28 @@ func (s *OpenAIGatewayService) observeCodexPassiveDegradation(
 				logger.LegacyPrintf("service.codex_passive_degradation", "clear_temp_unschedulable_failed: account_id=%d err=%v", accountID, err)
 			}
 		}
-		if tr.shouldPersist {
-			if err := s.accountRepo.UpdateExtra(updateCtx, accountID, map[string]any{
+		if tr.shouldPersist || tr.shouldBlock {
+			extraPatch := map[string]any{
 				CodexPassiveDegradationExtraKey: stateCopy,
-			}); err != nil {
+			}
+			if tr.shouldBlock {
+				blockUntilCopy := tr.blockUntil
+				recoveryModels := append([]string(nil), settings.Models...)
+				if len(recoveryModels) == 0 && obs.Model != "" {
+					recoveryModels = []string{obs.Model}
+				}
+				extraPatch[CodexAutoDegradationCheckExtraKey] = CodexAutoDegradationCheckState{
+					Status:        codexAutoDegradationStatusDegraded,
+					CheckedAt:     stateCopy.ObservedAt,
+					NextCheckAt:   tr.recheckAt,
+					BlockedUntil:  &blockUntilCopy,
+					CircuitOpen:   tr.circuitOpen,
+					TriggerSource: CodexPassiveDegradationReasonSource,
+					Models:        recoveryModels,
+					Reason:        "passive_degradation_check: " + obs.Reason,
+				}
+			}
+			if err := s.accountRepo.UpdateExtra(updateCtx, accountID, extraPatch); err != nil {
 				logger.LegacyPrintf("service.codex_passive_degradation", "update_extra_failed: account_id=%d err=%v", accountID, err)
 			}
 		}

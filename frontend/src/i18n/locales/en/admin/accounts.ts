@@ -360,6 +360,8 @@ export default {
         overloadedUntil: 'Overloaded until {time}',
         viewTempUnschedDetails: 'View temp unschedulable details',
         tempUnschedulableUntil: 'Resumes {time}',
+        degradationCircuitBroken: 'Circuit Broken',
+        degradationRecheckAt: 'Next probe {time}',
         passiveDegradationSignal: 'Degraded {count}/{threshold}'
       },
       columns: {

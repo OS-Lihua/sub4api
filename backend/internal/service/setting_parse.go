@@ -922,12 +922,11 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	// 保证读取路径（GET 回显 / 保存合并）永远拿到可用配置。
 	result.CodexAutoDegradationCheck = DefaultCodexAutoDegradationCheckSettings()
 	if raw := strings.TrimSpace(settings[SettingKeyCodexAutoDegradationCheck]); raw != "" {
-		parsed := *DefaultCodexAutoDegradationCheckSettings()
-		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		parsed, err := UnmarshalCodexAutoDegradationCheckSettings(raw)
+		if err != nil {
 			slog.Warn("[Setting] parseSettings: unmarshal codex_auto_degradation_check failed", "error", err)
 		} else {
-			normalizeCodexAutoDegradationCheckSettings(&parsed)
-			result.CodexAutoDegradationCheck = &parsed
+			result.CodexAutoDegradationCheck = parsed
 		}
 	}
 	// codex_cli_only 加固

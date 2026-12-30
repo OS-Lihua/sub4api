@@ -3953,16 +3953,25 @@ func (r *accountRepository) ListDueUpstreamBillingProbeAccounts(ctx context.Cont
 }
 
 // ListDueCodexAutoDegradationCheckAccounts 返回已到期（或首次运行、从未检查
-// 过）的自动降智检测候选账号，按 next_check_at 升序（未设置优先）限制 limit。
-//
-// 候选口径 = 诊断面板的账号口径：OpenAI 平台、oauth/setup-token、active。
-// 刻意不按 temp_unschedulable 过滤——被封锁（无论谁写的）的账号必须继续
-// 入选，否则封锁账号永远不会被复查。时间戳解析与
-// ListDueUpstreamBillingProbeAccounts 相同：Go 侧 RFC3339Nano 可能有 9 位
-// 微秒以上精度，jsonpath datetime() 只认 6 位，先截断再解析，否则所有
-// 时间都会被判为非法、排序退化为按 id。
+// 过）的自动降智检测候选账号（同时包含正常未限流健康池与降智熔断待恢复池）。
 func (r *accountRepository) ListDueCodexAutoDegradationCheckAccounts(ctx context.Context, now time.Time, limit int) ([]service.Account, error) {
-	if limit <= 0 {
+	return r.ListDueCodexAutoDegradationCheckAccountsByMode(ctx, now, limit, true, true)
+}
+
+// ListDueCodexAutoDegradationCheckAccountsByMode 按启停模式分层捞取候选账号：
+//   - 仅限 OpenAI oauth/setup-token、active、非影子（parent_account_id IS NULL）、可调度（schedulable IS TRUE）；
+//   - 严格排除已过期、429 限流中（rate_limit_reset_at > now）、529 过载中（overload_until > now）账号；
+//   - 严格排除因其它子系统（401/503/阈值等非降智原因）处于临时不可调度的账号；
+//   - includeHealthy 控制是否纳入正常未限流健康池，includeRecovery 控制是否纳入已被降智熔断的待恢复池，
+//     且优先处理已到期的熔断恢复账号以便探针通过后尽快自动重启调度。
+func (r *accountRepository) ListDueCodexAutoDegradationCheckAccountsByMode(
+	ctx context.Context,
+	now time.Time,
+	limit int,
+	includeHealthy bool,
+	includeRecovery bool,
+) ([]service.Account, error) {
+	if limit <= 0 || (!includeHealthy && !includeRecovery) {
 		return []service.Account{}, nil
 	}
 	if r.sql == nil {
@@ -3970,19 +3979,38 @@ func (r *accountRepository) ListDueCodexAutoDegradationCheckAccounts(ctx context
 	}
 
 	rows, err := r.sql.QueryContext(ctx, `
-	WITH candidates AS (
+	WITH classified AS (
 		SELECT
 			id,
-			extra #>> '{codex_degradation_check,next_check_at}' AS next_check_at
+			extra #>> '{codex_degradation_check,next_check_at}' AS next_check_at,
+			(temp_unschedulable_until IS NOT NULL AND temp_unschedulable_until > $1) AS has_active_temp_unsched,
+			COALESCE(temp_unschedulable_reason, '') ~ '"source"\s*:\s*"(auto_degradation_check|passive_degradation_check)"' AS has_degradation_reason
 		FROM accounts
 		WHERE deleted_at IS NULL
 			AND status = 'active'
 			AND platform = 'openai'
 			AND type IN ('oauth', 'setup-token')
+			AND parent_account_id IS NULL
+			AND schedulable IS TRUE
+			AND (auto_pause_on_expired IS NOT TRUE OR expires_at IS NULL OR expires_at > $1)
+			AND (rate_limit_reset_at IS NULL OR rate_limit_reset_at <= $1)
+			AND (overload_until IS NULL OR overload_until <= $1)
+	), candidates AS (
+		SELECT
+			id,
+			next_check_at,
+			(has_active_temp_unsched AND has_degradation_reason) AS is_degradation_blocked
+		FROM classified
+		WHERE (NOT has_active_temp_unsched OR has_degradation_reason)
+			AND (
+				($3::boolean AND NOT (has_active_temp_unsched AND has_degradation_reason))
+				OR ($4::boolean AND (has_active_temp_unsched AND has_degradation_reason))
+			)
 	), parsed AS MATERIALIZED (
 		SELECT
 			id,
 			next_check_at,
+			is_degradation_blocked,
 			next_check_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$' AS rfc3339_shape,
 			jsonb_path_query_first_tz(
 				jsonb_build_object(
@@ -4002,6 +4030,7 @@ func (r *accountRepository) ListDueCodexAutoDegradationCheckAccounts(ctx context
 		SELECT
 			id,
 			next_check_at,
+			is_degradation_blocked,
 			parsed_next_check_at,
 			rfc3339_shape AND parsed_next_check_at IS NOT NULL AS valid_next_check_at
 		FROM parsed
@@ -4012,6 +4041,7 @@ func (r *accountRepository) ListDueCodexAutoDegradationCheckAccounts(ctx context
 		OR NOT valid_next_check_at
 		OR CASE WHEN valid_next_check_at THEN parsed_next_check_at::timestamptz <= $1 ELSE FALSE END
 	ORDER BY
+		CASE WHEN is_degradation_blocked THEN 0 ELSE 1 END ASC,
 		CASE
 			WHEN next_check_at IS NULL OR NOT valid_next_check_at
 			THEN 0
@@ -4020,7 +4050,7 @@ func (r *accountRepository) ListDueCodexAutoDegradationCheckAccounts(ctx context
 		CASE WHEN valid_next_check_at THEN parsed_next_check_at::timestamptz END ASC NULLS FIRST,
 		id ASC
 	LIMIT $2
-	`, now.UTC(), limit)
+	`, now.UTC(), limit, includeHealthy, includeRecovery)
 	if err != nil {
 		return nil, err
 	}

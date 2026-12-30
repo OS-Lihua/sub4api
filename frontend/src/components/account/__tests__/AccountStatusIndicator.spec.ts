@@ -318,4 +318,37 @@ describe('AccountStatusIndicator', () => {
     // AICredits 积分耗尽状态应显示
     expect(wrapper.text()).toContain('admin.accounts.status.creditsExhausted')
   })
+
+  it('锁存熔断（circuit_open=true）→ 显示降智已熔断及下次探针复检时间', () => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          id: 9,
+          name: 'oa-cb',
+          platform: 'openai',
+          type: 'oauth',
+          temp_unschedulable_until: '2099-12-30T12:45:00Z',
+          temp_unschedulable_reason: JSON.stringify({
+            source: 'auto_degradation_check',
+            status: 'degraded',
+            circuit_open: true,
+            recheck_at_unix: 4102316700,
+            models: ['gpt-6.3-astra'],
+            probe_results: [
+              { model: 'gpt-6.3-astra', status: 'degraded', predicted_model: 'luna' }
+            ]
+          })
+        })
+      },
+      global: {
+        stubs: {
+          Icon: true
+        }
+      }
+    })
+
+    expect(wrapper.text()).toContain('admin.accounts.status.degradationCircuitBroken')
+    expect(wrapper.text()).toContain('gpt-6.3-astra → luna')
+    expect(wrapper.text()).toContain('admin.accounts.status.degradationRecheckAt')
+  })
 })

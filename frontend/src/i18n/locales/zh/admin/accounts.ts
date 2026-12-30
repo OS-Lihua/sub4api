@@ -564,6 +564,8 @@ export default {
         overloadedUntil: '负载过重，重置时间：{time}',
         viewTempUnschedDetails: '查看临时不可调度详情',
         tempUnschedulableUntil: '预计 {time} 恢复',
+        degradationCircuitBroken: '降智已熔断',
+        degradationRecheckAt: '下次探针复检 {time}',
         passiveDegradationSignal: '降智信号 {count}/{threshold}'
       },
       tempUnschedulable: {
