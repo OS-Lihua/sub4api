@@ -183,6 +183,7 @@ func groupCodexModelMetadata(
 	publicAlias := upstreamModel != modelID
 	candidates := make([]UpstreamModelMetadata, 0)
 	missingMetadata := false
+	audioInput := true
 	for i := range accounts {
 		account := &accounts[i]
 		if account.Platform != platform {
@@ -207,6 +208,7 @@ func groupCodexModelMetadata(
 			publicAlias = true
 		}
 		metadata, ok := account.GetUpstreamModelMetadata(lookupModel)
+		audioInput = audioInput && accountCodexModelSupportsAudioInput(account, lookupModel, normalizeCodexInputModalities(metadata.InputModalities))
 		if !ok {
 			if explicitTargetsConflict {
 				return codexModelMetadataOverride{
@@ -232,7 +234,35 @@ func groupCodexModelMetadata(
 		metadata.DisplayName = modelID
 		metadata.Description = configuredCodexCustomDescription
 	}
+	metadata.audioInput = audioInput
 	return metadata, true
+}
+
+func accountCodexModelSupportsAudioInput(account *Account, modelID string, modalities []string) bool {
+	if account == nil || !account.IsOpenAI() {
+		return false
+	}
+	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
+		return false
+	}
+	if len(modalities) > 0 && stringSliceContains(modalities, "audio") {
+		return true
+	}
+	canonical := canonicalizeOpenAIModelAliasSpelling(modelID)
+	if canonical == "gpt-6.3-astra" || strings.HasPrefix(canonical, "gpt-6.3-astra-") {
+		if account.IsOpenAIOAuthLike() {
+			return true
+		}
+		baseURL := strings.TrimSpace(account.GetCredential("base_url"))
+		if baseURL == "" {
+			baseURL = account.GetOpenAIBaseURL()
+		}
+		return account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(baseURL)
+	}
+	if len(modalities) > 0 {
+		return false
+	}
+	return account.IsOpenAIOAuthLike() && (canonical == "gpt-6.2-sol" || strings.HasPrefix(canonical, "gpt-6.2-sol-"))
 }
 
 func codexExplicitModelTargetsConflict(accounts []Account, modelID string) bool {

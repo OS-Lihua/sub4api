@@ -435,6 +435,7 @@ type configuredCodexModelDescriptor struct {
 
 type codexModelMetadataOverride struct {
 	UpstreamModelMetadata
+	audioInput              bool
 	reasoningConflict       bool
 	inputModalitiesConflict bool
 }
@@ -1025,6 +1026,9 @@ func buildCodexModelsManifest(
 			// a stale official Astra snapshot cannot downgrade the catalog,
 			// while preserving additional upstream modalities such as audio.
 			descriptor.InputModalities = ensureCodexInputModalitiesInclude(descriptor.InputModalities, "text", "image")
+		}
+		if modelMetadata[modelID].audioInput {
+			descriptor.InputModalities = ensureCodexInputModalitiesInclude(descriptor.InputModalities, "audio")
 		}
 		if metadataModelID != modelID {
 			descriptor.DisplayName = modelID
