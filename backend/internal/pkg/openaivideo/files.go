@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/MACOS-DO/sub4api/internal/config"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 )
@@ -38,11 +39,11 @@ const (
 	// DefaultMaxWorkingBytes bounds shared in-flight memory across concurrent
 	// video_read requests for MCP frame reads, decoded frame data URLs,
 	// multi-turn replay documents, payload transformations, and SSE turn buffers.
-	DefaultMaxWorkingBytes int64 = 128 << 20
+	DefaultMaxWorkingBytes = config.DefaultCodexVideoReadMaxWorkingBytes
 	// DefaultMaxActiveReads bounds the number of concurrent in-flight video_read
 	// inspection loops per instance so unpooled JSON/HTTP scratch allocations
 	// remain strictly bounded.
-	DefaultMaxActiveReads = 8
+	DefaultMaxActiveReads = config.DefaultCodexVideoReadMaxConcurrency
 	// DefaultTTL is how long an uploaded MP4 remains readable in memory.
 	DefaultTTL = 15 * time.Minute
 	// DefaultUploadTimeout bounds the total wall-clock read duration of one
@@ -159,6 +160,19 @@ func NewStore() *Store {
 	return newStore(DefaultMaxFileBytes, DefaultMaxTotalBytes, DefaultMaxFiles, DefaultTTL)
 }
 
+// NewStoreWithReadLimits overrides only the shared video_read limits. Each
+// non-positive value keeps its default for callers with a zero-value config.
+func NewStoreWithReadLimits(maxActiveReads int, maxWorkingBytes int64) *Store {
+	s := NewStore()
+	if maxActiveReads > 0 {
+		s.maxActiveReads = maxActiveReads
+	}
+	if maxWorkingBytes > 0 {
+		s.maxWorking = maxWorkingBytes
+	}
+	return s
+}
+
 func newStore(maxFile, maxTotal int64, maxFiles int, ttl time.Duration) *Store {
 	return &Store{
 		files:          make(map[string]*storedFile),
@@ -208,10 +222,23 @@ func (s *Store) NewWorkingLease() *WorkingLease {
 // AcquireWorkingLease reserves one active concurrent video_read execution slot
 // and returns a WorkingLease backed by s.
 func (s *Store) AcquireWorkingLease() (*WorkingLease, error) {
+	return s.AcquireWorkingLeaseWithLimits(0, 0)
+}
+
+// AcquireWorkingLeaseWithLimits updates the shared budgets and checks admission
+// under the same lock. Retain all staged files, reservations and active leases
+// when limits change. A zero limit leaves the corresponding budget unchanged.
+func (s *Store) AcquireWorkingLeaseWithLimits(maxActiveReads int, maxWorkingBytes int64) (*WorkingLease, error) {
 	if s == nil {
 		return nil, NewMemoryLimitError()
 	}
 	s.mu.Lock()
+	if maxActiveReads > 0 {
+		s.maxActiveReads = maxActiveReads
+	}
+	if maxWorkingBytes > 0 {
+		s.maxWorking = maxWorkingBytes
+	}
 	limit := s.maxActiveReads
 	if limit <= 0 {
 		limit = DefaultMaxActiveReads

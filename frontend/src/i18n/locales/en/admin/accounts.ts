@@ -858,14 +858,14 @@ export default {
         codexImageToolBadgeBlock: 'Client image tools stripped',
         codexVideoReadBridge: 'Codex video_read bridge',
         codexVideoReadBridgeDesc:
-          'Direct OpenAI OAuth accounts can stage MP4s in memory (/v1/files) and read video via non-streaming /v1/responses. With ctx_pool enabled, model turns reuse a WebSocket. Uploads and frame extraction stay on HTTP. Account settings override channel and global settings.',
+          'Direct OpenAI OAuth accounts can stage MP4s in memory (/v1/files) and read video via non-streaming /v1/responses. With ctx_pool enabled, model turns reuse a WebSocket. Uploads and frame extraction stay on HTTP. Account settings override channel and deployment defaults. Disable in System Settings stops all accounts.',
         codexVideoReadBridgeApiKeyDesc:
-          'Controls /v1/files upload and non-streaming /v1/responses video_read relay for OpenAI API key accounts backed by an upstream OAuth / video_read gateway. Off by default and never enabled implicitly by channel or global settings.',
+          'Controls /v1/files upload and non-streaming /v1/responses video_read relay for OpenAI API key accounts. Requires an upstream that supports video_read and explicit opt-in for this account. Disable in System Settings stops all accounts.',
         codexVideoReadBridgeInherit: 'Follow channel / global',
         codexVideoReadBridgeInheritDesc: 'No account override; follows the channel or global bridge setting.',
         codexVideoReadBridgeEnabled: 'Enable video_read bridge',
-        codexVideoReadBridgeEnabledDesc: 'Explicitly enable /v1/files staging and server-side video_read bridging (also enables its group when global default is off).',
-        codexVideoReadBridgeApiKeyEnabledDesc: 'Explicitly enable /v1/files relay upload and /v1/responses video_read forwarding for this API key account (use only when its upstream supports video_read; also enables its group when global default is off).',
+        codexVideoReadBridgeEnabledDesc: 'Enable /v1/files staging and server-side video_read bridging for this account.',
+        codexVideoReadBridgeApiKeyEnabledDesc: 'Enable /v1/files relay upload and /v1/responses video_read forwarding for this API key account.',
         codexVideoReadBridgeDisabled: 'Disable video_read bridge',
         codexVideoReadBridgeDisabledDesc: 'Explicitly exclude this account from video_read bridging even when enabled by channel or global settings.',
         codexVideoReadBridgeApiKeyDisabledDesc: 'Default off; this API key account will not participate in video_read routing.',

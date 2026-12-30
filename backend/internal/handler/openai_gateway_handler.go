@@ -901,7 +901,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}()
 			forwardCtx := c.Request.Context()
 			if videoRead {
-				workingLease, leaseErr := h.gatewayService.VideoStore().AcquireWorkingLease()
+				workingLease, leaseErr := h.gatewayService.AcquireVideoReadLease(forwardCtx)
 				if leaseErr != nil {
 					videoSlotErr = leaseErr
 					return nil, leaseErr
@@ -912,6 +912,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()
 		if videoSlotErr != nil {
+			if errors.Is(videoSlotErr, service.ErrCodexVideoReadDisabled) {
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+				h.handleStreamingAwareError(c, http.StatusForbidden, "invalid_request_error", videoSlotErr.Error(), streamStarted)
+				return
+			}
 			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "server_error", videoSlotErr.Error(), streamStarted)
 			return
 		}

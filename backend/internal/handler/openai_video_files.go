@@ -109,6 +109,13 @@ func (h *OpenAIGatewayHandler) prepareResponsesVideoRead(
 		return false, nil, false
 	}
 	if !h.gatewayService.IsCodexVideoReadBridgeEnabledForAPIKey(c.Request.Context(), apiKey) {
+		// An explicit admin stop must not pass a hosted request and its local
+		// file ID through to the ordinary upstream Responses route.
+		if refErr == nil && h.gatewayService.IsCodexVideoReadDisabled(c.Request.Context()) {
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+			h.errorResponse(c, http.StatusForbidden, "invalid_request_error", service.ErrCodexVideoReadDisabled.Error())
+			return true, nil, true
+		}
 		return false, nil, false
 	}
 	if legacyCompact || nativeV2 {

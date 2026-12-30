@@ -484,6 +484,20 @@ export default {
         saved: 'OpenCode Go 用量刷新设置已保存',
         saveFailed: '保存 OpenCode Go 用量刷新设置失败'
       },
+      codexVideoRead: {
+        title: 'Codex 视频读取桥接（video_read）',
+        inherit: '跟随部署配置',
+        enable: '启用',
+        disable: '停用',
+        defaultOn: '部署配置默认开启。',
+        defaultOff: '部署配置默认关闭。',
+        policyHint: '直连 OAuth 账号优先使用账号设置，其次是渠道设置，未指定时使用这里的默认值。API Key 账号需单独开启。',
+        stopHint: '保存后，所有账号和渠道都会停止接受新的视频上传和读取请求。已上传的文件仍可删除。',
+        concurrency: '单实例视频并发上限',
+        memory: '单实例共享处理内存（MiB）',
+        limitHint: '留空沿用部署值（{count} 路并发、{memory} MiB）。处理内存不含 MP4 暂存。每次视频读取占用一个账号并发名额，与文本和音频共用。',
+        invalidLimits: '视频并发上限和处理内存（MiB）请填写正整数，或留空使用部署值。',
+      },
       gatewayForwarding: {
         title: '请求转发行为',
         description: '控制请求转发到上游 OAuth 账号时的行为',

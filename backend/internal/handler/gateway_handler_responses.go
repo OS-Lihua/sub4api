@@ -70,7 +70,13 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	if h.openAIGatewayService != nil && openaivideo.MayContainVideoReference(body) {
-		if _, matched, _ := openaivideo.Reference(body); matched &&
+		_, matched, refErr := openaivideo.Reference(body)
+		if matched && refErr == nil && h.openAIGatewayService.IsCodexVideoReadDisabled(c.Request.Context()) {
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+			h.responsesErrorResponse(c, http.StatusForbidden, "invalid_request_error", service.ErrCodexVideoReadDisabled.Error())
+			return
+		}
+		if matched &&
 			(h.openAIGatewayService.IsCodexVideoReadBridgeEnabled(c.Request.Context(), nil, apiKey) ||
 				h.openAIGatewayService.IsCodexVideoReadBridgeEnabledForAPIKey(c.Request.Context(), apiKey)) {
 			h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "video_read requires an OpenAI OAuth or video_read-enabled API key group")

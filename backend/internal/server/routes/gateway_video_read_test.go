@@ -307,9 +307,11 @@ func (r *videoRouteAccountRepo) SetTempUnschedulable(context.Context, int64, tim
 
 type videoRouteConcurrencyCache struct {
 	service.ConcurrencyCache
-	mu         sync.Mutex
-	userSlots  map[int64]map[string]struct{}
-	onUserWait func(userID int64)
+	mu              sync.Mutex
+	userSlots       map[int64]map[string]struct{}
+	onUserWait      func(userID int64)
+	accountLimits   []int
+	accountReleases int
 }
 
 func (c *videoRouteConcurrencyCache) AcquireUserSlot(_ context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
@@ -352,10 +354,16 @@ func (c *videoRouteConcurrencyCache) IncrementWaitCount(_ context.Context, userI
 func (c *videoRouteConcurrencyCache) DecrementWaitCount(context.Context, int64) error {
 	return nil
 }
-func (c *videoRouteConcurrencyCache) AcquireAccountSlot(context.Context, int64, int, string) (bool, error) {
+func (c *videoRouteConcurrencyCache) AcquireAccountSlot(_ context.Context, _ int64, limit int, _ string) (bool, error) {
+	c.mu.Lock()
+	c.accountLimits = append(c.accountLimits, limit)
+	c.mu.Unlock()
 	return true, nil
 }
 func (c *videoRouteConcurrencyCache) ReleaseAccountSlot(context.Context, int64, string) error {
+	c.mu.Lock()
+	c.accountReleases++
+	c.mu.Unlock()
 	return nil
 }
 func (c *videoRouteConcurrencyCache) GetAccountConcurrency(context.Context, int64) (int, error) {
@@ -669,6 +677,7 @@ type videoRouteHarness struct {
 type videoRouteOptions struct {
 	moderationSvc *service.ContentModerationService
 	channelSvc    *service.ChannelService
+	settings      *service.SettingService
 }
 
 func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string, accounts []service.Account, opts ...videoRouteOptions) *videoRouteHarness {
@@ -750,7 +759,7 @@ func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string
 	openAIGateway := service.NewOpenAIGatewayService(
 		accountRepo, nil, nil, &videoRouteUserRepo{}, nil, rateRepo, &videoRouteStickyCache{},
 		cfg, nil, concurrencyService, billingService, nil, billingCache, upstream, deferred,
-		nil, nil, pricingResolver, opt.channelSvc, nil, nil, &videoRouteQuotaRepo{},
+		nil, nil, pricingResolver, opt.channelSvc, nil, opt.settings, &videoRouteQuotaRepo{},
 	)
 	t.Cleanup(openAIGateway.CloseOpenAIWSPool)
 
@@ -870,6 +879,103 @@ func TestGatewayVideoReadDisabledByDefaultAndNoRegression(t *testing.T) {
 	h.router.ServeHTTP(wResp, respReq)
 	require.Equal(t, http.StatusOK, wResp.Code, "%s", wResp.Body.String())
 	require.Equal(t, "plain response", gjson.GetBytes(wResp.Body.Bytes(), "output.0.content.0.text").String())
+}
+
+func TestGatewayVideoReadConfiguredLimits(t *testing.T) {
+	acc := newOAuthVideoTestAccount(101, 1, nil)
+	acc.Concurrency = 3
+	acc.Extra = map[string]any{service.CodexVideoReadBridgeExtraKey: true}
+	repo := &videoRouteSettingRepo{values: make(map[string]string)}
+	settings := service.NewSettingService(repo, &config.Config{})
+	h := newVideoRouteHarness(t, false, service.PlatformOpenAI, []service.Account{acc}, videoRouteOptions{settings: settings})
+	h.cfg.Gateway.CodexVideoReadMaxConcurrency = 2
+	h.cfg.Gateway.CodexVideoReadMaxWorkingBytes = 1 << 20
+	save := func(policy service.CodexVideoReadSettings) {
+		t.Helper()
+		require.NoError(t, settings.UpdateSettings(t.Context(), &service.SystemSettings{CodexVideoRead: &policy}))
+	}
+
+	upload := httptest.NewRecorder()
+	h.router.ServeHTTP(upload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
+	require.Equal(t, http.StatusOK, upload.Code)
+	fileID := gjson.GetBytes(upload.Body.Bytes(), "id").String()
+	body := fmt.Sprintf(`{
+		"model":"gpt-5.4", "tools":[{"type":"video_read","execution":"server"}],
+		"input":[{"type":"message","role":"user","content":[
+			{"type":"input_text","text":"Verify frames."},
+			{"type":"input_video_reference","execution":"server","file_id":%q}
+		]}]
+	}`, fileID)
+	respond := func(body string, wantStatus int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer sk-video-alice")
+		req.Header.Set("Content-Type", "application/json")
+		h.router.ServeHTTP(w, req)
+		require.Equal(t, wantStatus, w.Code, "%s", w.Body.String())
+	}
+	inspect := func(wantStatus int) {
+		t.Helper()
+		respond(body, wantStatus)
+	}
+
+	store := h.openAIGateway.VideoStore()
+	first, err := h.openAIGateway.AcquireVideoReadLease(t.Context())
+	require.NoError(t, err)
+	second, err := h.openAIGateway.AcquireVideoReadLease(t.Context())
+	require.NoError(t, err)
+	inspect(http.StatusServiceUnavailable)
+	require.Empty(t, h.upstream.snapshot())
+
+	// The upload already warmed the account opt-in cache. The admin stop
+	// must take precedence without dropping that file or either active lease.
+	save(service.CodexVideoReadSettings{Mode: "disabled"})
+	inspect(http.StatusForbidden)
+	rejected := httptest.NewRecorder()
+	h.router.ServeHTTP(rejected, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
+	require.Equal(t, http.StatusNotFound, rejected.Code)
+	require.Equal(t, 2, store.ActiveReads())
+	require.Empty(t, h.upstream.snapshot())
+
+	one := 1
+	save(service.CodexVideoReadSettings{Mode: "enabled", MaxConcurrency: &one})
+	second.ReleaseAll()
+	inspect(http.StatusServiceUnavailable)
+	require.Empty(t, h.upstream.snapshot())
+	save(service.CodexVideoReadSettings{Mode: "inherit"})
+	require.NoError(t, first.AddFrameBytes(1<<20))
+	inspect(http.StatusServiceUnavailable)
+	require.Empty(t, h.upstream.snapshot())
+	require.Equal(t, 1, store.ActiveReads())
+
+	twoMiB := int64(2 << 20)
+	save(service.CodexVideoReadSettings{Mode: "inherit", MaxWorkingBytes: &twoMiB})
+	before := len(h.concurrencyRaw.accountLimits)
+	inspect(http.StatusOK)
+	require.Same(t, store, h.openAIGateway.VideoStore())
+	require.Equal(t, 1, store.ActiveReads())
+	require.Equal(t, int64(1<<20), store.WorkingUsed())
+	first.ReleaseAll()
+	require.Zero(t, store.ActiveReads())
+	require.Zero(t, store.WorkingUsed())
+
+	save(service.CodexVideoReadSettings{Mode: "disabled"})
+	// Each request, including the two-turn video inspection, takes one slot
+	// at the existing account limit. The admin stop only affects video.
+	respond(`{"model":"gpt-5.4","input":"hello"}`, http.StatusOK)
+	respond(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[
+		{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}
+	]}]}`, http.StatusOK)
+	inspect(http.StatusForbidden)
+	require.Equal(t, []int{3, 3, 3}, h.concurrencyRaw.accountLimits[before:])
+	require.Equal(t, len(h.concurrencyRaw.accountLimits), h.concurrencyRaw.accountReleases)
+
+	del := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodDelete, "/v1/files/"+fileID, nil)
+	req.Header.Set("Authorization", "Bearer sk-video-alice")
+	h.router.ServeHTTP(del, req)
+	require.Equal(t, http.StatusOK, del.Code)
 }
 
 func TestGatewayVideoReadEndToEndLifecycleOwnershipAndMixedPool(t *testing.T) {
@@ -1225,6 +1331,13 @@ type videoRouteSettingRepo struct {
 	values map[string]string
 }
 
+func (r *videoRouteSettingRepo) SetMultiple(_ context.Context, values map[string]string) error {
+	for key, value := range values {
+		r.values[key] = value
+	}
+	return nil
+}
+
 func (r *videoRouteSettingRepo) GetValue(_ context.Context, key string) (string, error) {
 	if v, ok := r.values[key]; ok {
 		return v, nil
@@ -1357,7 +1470,8 @@ func TestGatewayVideoReadAccountOptInCompositeGuardAndStagedDeleteCleanup(t *tes
 		},
 	}
 
-	h := newVideoRouteHarness(t, false, service.PlatformComposite, []service.Account{accOAuth, accClaude})
+	settings := service.NewSettingService(&videoRouteSettingRepo{values: make(map[string]string)}, &config.Config{})
+	h := newVideoRouteHarness(t, false, service.PlatformComposite, []service.Account{accOAuth, accClaude}, videoRouteOptions{settings: settings})
 
 	// 1. Upload succeeds because account 601 opted in.
 	wUpload := httptest.NewRecorder()
@@ -1367,17 +1481,35 @@ func TestGatewayVideoReadAccountOptInCompositeGuardAndStagedDeleteCleanup(t *tes
 
 	// 2. Model routed to non-OpenAI platform in an account-opted-in composite group must be rejected locally with 400.
 	wClaude := httptest.NewRecorder()
-	claudeReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{
+	claudeBody := `{
 		"model": "claude-sonnet-4-5",
 		"tools": [{"type": "video_read", "execution": "server"}],
-		"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}, {"type": "input_video_reference", "execution": "server", "file_id": "`+fileID+`"}]}]
-	}`))
+		"input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}, {"type": "input_video_reference", "execution": "server", "file_id": "` + fileID + `"}]}]
+	}`
+	claudeReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(claudeBody))
 	claudeReq.Header.Set("Content-Type", "application/json")
 	claudeReq.Header.Set("Authorization", "Bearer sk-video-alice")
 	h.router.ServeHTTP(wClaude, claudeReq)
 	require.Equal(t, http.StatusBadRequest, wClaude.Code, "%s", wClaude.Body.String())
 	require.Contains(t, wClaude.Body.String(), "video_read requires an OpenAI OAuth")
 	require.Empty(t, h.upstream.snapshot())
+
+	// An explicit stop also keeps staged file IDs out of non-OpenAI upstreams.
+	setMode := func(mode string) {
+		t.Helper()
+		require.NoError(t, settings.UpdateSettings(t.Context(), &service.SystemSettings{
+			CodexVideoRead: &service.CodexVideoReadSettings{Mode: mode},
+		}))
+	}
+	setMode("disabled")
+	blocked := httptest.NewRecorder()
+	retry := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(claudeBody))
+	retry.Header.Set("Content-Type", "application/json")
+	retry.Header.Set("Authorization", "Bearer sk-video-alice")
+	h.router.ServeHTTP(blocked, retry)
+	require.Equal(t, http.StatusForbidden, blocked.Code, "%s", blocked.Body.String())
+	require.Empty(t, h.upstream.snapshot())
+	setMode("inherit")
 
 	// 3. Even if account opt-in is later removed (feature gate now false), owner can still DELETE already-staged file
 	// via O(1) in-memory HasFile check without querying the database.

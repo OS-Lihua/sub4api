@@ -30,6 +30,49 @@ func TestLoadDefaultModelsListReadMaxBytes(t *testing.T) {
 	require.Equal(t, DefaultModelsListReadMaxBytes, cfg.Gateway.ModelsListReadMaxBytes)
 }
 
+func TestLoadCodexVideoReadLimits(t *testing.T) {
+	const limitsYAML = `gateway:
+  codex_video_read_max_concurrency: 12
+  codex_video_read_max_working_bytes: 268435456
+`
+	for _, tt := range []struct {
+		name           string
+		yaml           string
+		concurrencyEnv string
+		workingEnv     string
+		wantConcurrent int
+		wantBytes      int64
+	}{
+		{name: "defaults", wantConcurrent: 32, wantBytes: 512 << 20},
+		{
+			name:           "yaml with empty compose overrides",
+			yaml:           limitsYAML,
+			wantConcurrent: 12, wantBytes: 256 << 20,
+		},
+		{
+			name:           "environment overrides yaml",
+			yaml:           limitsYAML,
+			concurrencyEnv: "64", workingEnv: "4294967296",
+			wantConcurrent: 64, wantBytes: 4 << 30,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			t.Setenv("GATEWAY_CODEX_VIDEO_READ_MAX_CONCURRENCY", tt.concurrencyEnv)
+			t.Setenv("GATEWAY_CODEX_VIDEO_READ_MAX_WORKING_BYTES", tt.workingEnv)
+			if tt.yaml != "" {
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				require.NoError(t, os.WriteFile(path, []byte(tt.yaml), 0o600))
+				t.Setenv("CONFIG_FILE", path)
+			}
+			cfg, err := Load()
+			require.NoError(t, err)
+			require.Equal(t, tt.wantConcurrent, cfg.Gateway.CodexVideoReadMaxConcurrency)
+			require.Equal(t, tt.wantBytes, cfg.Gateway.CodexVideoReadMaxWorkingBytes)
+		})
+	}
+}
+
 func TestLoadTimezonePrecedence(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -1838,6 +1881,16 @@ func TestValidateConfigErrors(t *testing.T) {
 			name:    "gateway models list read limit",
 			mutate:  func(c *Config) { c.Gateway.ModelsListReadMaxBytes = 0 },
 			wantErr: "gateway.models_list_read_max_bytes",
+		},
+		{
+			name:    "gateway video read concurrency",
+			mutate:  func(c *Config) { c.Gateway.CodexVideoReadMaxConcurrency = 0 },
+			wantErr: "gateway.codex_video_read_max_concurrency",
+		},
+		{
+			name:    "gateway video read memory",
+			mutate:  func(c *Config) { c.Gateway.CodexVideoReadMaxWorkingBytes = -1 },
+			wantErr: "gateway.codex_video_read_max_working_bytes",
 		},
 		{
 			name:    "gateway response header timeout",

@@ -86,6 +86,9 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsOmitting(ctx contex
 // it omitted, so in that case the caches are rebuilt from storage rather than
 // from the request struct.
 func (s *SettingService) refreshCachedSettingsAfterWrite(ctx context.Context, settings *SystemSettings, omitted OmittedSettingKeys) {
+	if _, skip := omitted[SettingKeyCodexVideoRead]; !skip && settings.CodexVideoRead != nil {
+		s.codexVideoReadCache.invalidate()
+	}
 	s.InvalidateCodexProbeTemplateCache()
 	if len(omitted) == 0 {
 		s.refreshCachedSettings(settings)
@@ -500,6 +503,16 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 		return nil, infraerrors.BadRequest("INVALID_CODEX_HARVEST_PROXY", err.Error())
 	}
 	updates[SettingKeyOpenAICodexTicketHarvestProxyURL] = strings.TrimSpace(settings.OpenAICodexTicketHarvestProxyURL)
+	if settings.CodexVideoRead != nil {
+		if err := settings.CodexVideoRead.validate(); err != nil {
+			return nil, err
+		}
+		blob, err := json.Marshal(settings.CodexVideoRead)
+		if err != nil {
+			return nil, fmt.Errorf("marshal codex video read settings: %w", err)
+		}
+		updates[SettingKeyCodexVideoRead] = string(blob)
+	}
 	// 自动降智检测：nil = 请求未携带该配置，跳过写入以保留既有值（与
 	// DefaultPlatformQuotas 的整体替换语义一致）；非 nil 时先整体校验再落库。
 	if settings.CodexAutoDegradationCheck != nil {

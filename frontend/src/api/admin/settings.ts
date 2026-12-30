@@ -31,6 +31,18 @@ export interface PlatformQuotaLimits {
 
 export type CodexDegradationProbeMode = "lightweight" | "audio" | "dubias";
 
+export interface CodexVideoReadSettings {
+  mode: "inherit" | "enabled" | "disabled";
+  max_concurrency: number | null;
+  max_working_bytes: number | null;
+}
+
+export interface CodexVideoReadDefaults {
+  enabled: boolean;
+  max_concurrency: number;
+  max_working_bytes: number;
+}
+
 /** 自动降智轮询、自动熔断自愈与实时被动降智检测配置（interval/block 单位为分钟） */
 export interface CodexAutoDegradationCheckSettings {
   enabled: boolean;
@@ -667,6 +679,8 @@ export interface SystemSettings {
   openai_codex_ticket_prompt_template_default: string;
   openai_codex_ticket_harvest_proxy_url: string;
   openai_codex_ticket_harvest_proxy_configured: boolean;
+  codex_video_read: CodexVideoReadSettings;
+  codex_video_read_defaults: CodexVideoReadDefaults;
   // 自动降智检测运行器配置（默认关闭）
   codex_auto_degradation_check: CodexAutoDegradationCheckSettings;
   // codex_cli_only 加固
@@ -999,6 +1013,7 @@ export interface UpdateSettingsRequest {
   openai_codex_ticket_allow_without_ticket?: boolean;
   openai_codex_ticket_prompt_template?: string;
   openai_codex_ticket_harvest_proxy_url?: string;
+  codex_video_read?: Partial<CodexVideoReadSettings>;
   // 自动降智检测（整体替换；省略 = 不修改）
   codex_auto_degradation_check?: CodexAutoDegradationCheckSettings;
   // codex_cli_only 加固

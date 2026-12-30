@@ -491,6 +491,20 @@ export default {
         saved: 'OpenCode Go usage refresh settings saved',
         saveFailed: 'Failed to save OpenCode Go usage refresh settings'
       },
+      codexVideoRead: {
+        title: "Codex video reading (video_read)",
+        inherit: "Use deployment settings",
+        enable: "Enable",
+        disable: "Disable",
+        defaultOn: "The deployment default is on.",
+        defaultOff: "The deployment default is off.",
+        policyHint: "Direct OAuth accounts use the account setting first, then the channel setting, then this default. API key accounts must opt in individually.",
+        stopHint: "Saving blocks new video uploads and reads across all accounts and channels. Previously uploaded files can still be deleted.",
+        concurrency: "Concurrent video reads per instance",
+        memory: "Shared working memory per instance (MiB)",
+        limitHint: "Leave blank to use the deployment values ({count} concurrent reads, {memory} MiB). MP4 staging has a separate budget. Each read uses one account slot shared with text and audio.",
+        invalidLimits: "Enter positive whole numbers for video concurrency and working memory (MiB), or leave them blank to use the deployment values.",
+      },
       gatewayForwarding: {
         title: 'Request Forwarding',
         description: 'Control how requests are forwarded to upstream OAuth accounts',
