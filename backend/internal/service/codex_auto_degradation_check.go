@@ -20,21 +20,26 @@ import (
 const (
 	// CodexAutoDegradationCheckExtraKey 是 accounts.extra 中保存本功能
 	// 每账号调度状态的 key：{"status","checked_at","next_check_at",
-	// "blocked_until","models","reason","probe_results"}。
+	// "blocked_until","circuit_open","recovered_at","models","probe_mode","reason","probe_results"}。
 	CodexAutoDegradationCheckExtraKey = "codex_degradation_check"
 
 	// CodexAutoDegradationCheckReasonSource 是写入 temp_unschedulable_reason
-	// 的机器可读标记。只有携带该 source 的封锁才会被本功能自动解除，
+	// 的机器可读标记。只有携带降智检测 source 的封锁才会被本功能自动解除，
 	// 503 临时停调规则等其它子系统写入的封锁必须原样存活。
 	CodexAutoDegradationCheckReasonSource = "auto_degradation_check"
 
-	codexAutoDegradationCheckDefaultIntervalMinutes = 10
-	codexAutoDegradationCheckDefaultBlockMinutes    = 30
+	codexAutoDegradationCheckDefaultIntervalMinutes  = 10
+	codexAutoDegradationCheckDefaultBlockMinutes     = 30
 	codexAutoDegradationCheckDefaultPassiveThreshold = 3
 	codexAutoDegradationCheckMinPassiveThreshold     = 1
 	codexAutoDegradationCheckMaxPassiveThreshold     = 20
 	codexAutoDegradationCheckSettingsCacheTTL        = 30 * time.Second
 	codexAutoDegradationCheckSettingsErrorTTL        = 5 * time.Second
+	// 锁存熔断保护租约余量：确保在复检排队、探测执行或遭遇临时错误重试期间，
+	// TempUnschedulableUntil 始终晚于 NextCheckAt，绝不到点裸放行漏进业务流量。
+	codexAutoDegradationMinCircuitLeaseGrace  = 5 * time.Minute
+	codexAutoDegradationMaxCircuitLeaseGrace  = 15 * time.Minute
+	codexAutoDegradationMaxRecoveryRetryDelay = 5 * time.Minute
 	// 运行器扫描周期：以分钟粒度发现到期账号，具体间隔由设置决定。
 	codexAutoDegradationCheckCycleInterval = time.Minute
 	// 每批最多 8 个账号，为每个账号预留一轮模型检测时间，另留调度余量。
@@ -50,17 +55,26 @@ const (
 	codexAutoDegradationStatusFailed    = "failed"
 )
 
-// CodexAutoDegradationCheckSettings 控制自动降智检测后台运行器与实时被动降智检测。
-// 主动后台探针（Enabled）默认关闭，避免意外产生上游探测流量；
-// 被动检测（PassiveEnabled）仅观测真实上游响应头与 top_p，零额外流量，默认开启。
+// CodexAutoDegradationCheckSettings 控制自动降智轮询、自动熔断自愈与实时被动双信号检测。
+// 各项能力均支持独立启停：
+//   - Enabled：正常/未限流账号定时降智轮询开关（默认关闭，避免意外产生探测流量）；
+//   - CircuitBreakerEnabled：检测到降智时自动熔断停调开关（默认开启）；
+//   - AutoRecoverEnabled：已被降智熔断账号到期自动用探针复检并在通过后自动重启调度开关（默认关闭，可随轮询或单独开启）；
+//   - RecoveryVerifyQuestion：熔断恢复时加测推理题（答案 21）双确认开关（默认开启）；
+//   - PassiveEnabled / PassiveBlockEnabled：实时业务请求 HTTP 头 + top_p 被动双信号检测与达阈值熔断开关（零额外流量，默认开启）。
 type CodexAutoDegradationCheckSettings struct {
-	Enabled             bool     `json:"enabled"`
-	IntervalMinutes     int      `json:"interval_minutes"`
-	BlockMinutes        int      `json:"block_minutes"`
-	Models              []string `json:"models"`
-	PassiveEnabled      bool     `json:"passive_enabled"`
-	PassiveThreshold    int      `json:"passive_threshold"`
-	PassiveBlockEnabled bool     `json:"passive_block_enabled"`
+	Enabled                bool     `json:"enabled"`
+	IntervalMinutes        int      `json:"interval_minutes"`
+	BlockMinutes           int      `json:"block_minutes"`
+	Models                 []string `json:"models"`
+	ProbeMode              string   `json:"probe_mode"`
+	ProbeModes             []string `json:"probe_modes"`
+	CircuitBreakerEnabled  bool     `json:"circuit_breaker_enabled"`
+	AutoRecoverEnabled     bool     `json:"auto_recover_enabled"`
+	RecoveryVerifyQuestion bool     `json:"recovery_verify_question"`
+	PassiveEnabled         bool     `json:"passive_enabled"`
+	PassiveThreshold       int      `json:"passive_threshold"`
+	PassiveBlockEnabled    bool     `json:"passive_block_enabled"`
 }
 
 type cachedCodexAutoDegradationCheckSettings struct {
@@ -68,23 +82,55 @@ type cachedCodexAutoDegradationCheckSettings struct {
 	expiresAt int64
 }
 
-// DefaultCodexAutoDegradationCheckSettings 返回缺省配置：主动探针关闭、10 分钟一检、
-// 降智封锁 30 分钟、默认检测模型 gpt-6.1-sol；被动双信号检测默认开启、连续 3 次封锁。
+// DefaultCodexAutoDegradationCheckSettings 返回缺省配置：
+// 主动巡检与主动复检默认关闭（无额外上游请求）、轻量双信号探针、10 分钟一检、
+// 熔断复检 30 分钟、默认模型 gpt-6.1-sol；自动熔断与恢复推理双测开启；被动双信号检测开启（连续 3 次）。
 func DefaultCodexAutoDegradationCheckSettings() *CodexAutoDegradationCheckSettings {
 	return &CodexAutoDegradationCheckSettings{
-		Enabled:             false,
-		IntervalMinutes:     codexAutoDegradationCheckDefaultIntervalMinutes,
-		BlockMinutes:        codexAutoDegradationCheckDefaultBlockMinutes,
-		Models:              []string{"gpt-6.1-sol"},
-		PassiveEnabled:      true,
-		PassiveThreshold:    codexAutoDegradationCheckDefaultPassiveThreshold,
-		PassiveBlockEnabled: true,
+		Enabled:                false,
+		IntervalMinutes:        codexAutoDegradationCheckDefaultIntervalMinutes,
+		BlockMinutes:           codexAutoDegradationCheckDefaultBlockMinutes,
+		Models:                 []string{"gpt-6.1-sol"},
+		ProbeMode:              CodexDegradationProbeModeLightweight,
+		ProbeModes:             []string{CodexDegradationProbeModeLightweight},
+		CircuitBreakerEnabled:  true,
+		AutoRecoverEnabled:     false,
+		RecoveryVerifyQuestion: true,
+		PassiveEnabled:         true,
+		PassiveThreshold:       codexAutoDegradationCheckDefaultPassiveThreshold,
+		PassiveBlockEnabled:    true,
 	}
 }
 
+// UnmarshalCodexAutoDegradationCheckSettings 解析存储的 JSON 配置并兼容旧版结构：
+//   - 若旧版 JSON 未包含 auto_recover_enabled 字段，则默认跟随 enabled 状态；
+//   - 若旧版 JSON 仅包含单选 probe_mode 而无 probe_modes，则自动回填 probe_modes。
+func UnmarshalCodexAutoDegradationCheckSettings(raw string) (*CodexAutoDegradationCheckSettings, error) {
+	defaults := DefaultCodexAutoDegradationCheckSettings()
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaults, nil
+	}
+	settings := *defaults
+	settings.ProbeModes = nil
+	if err := json.Unmarshal([]byte(trimmed), &settings); err != nil {
+		return nil, err
+	}
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawFields); err == nil {
+		if _, hasAutoRecover := rawFields["auto_recover_enabled"]; !hasAutoRecover {
+			settings.AutoRecoverEnabled = settings.Enabled
+		}
+		if _, hasProbeModes := rawFields["probe_modes"]; !hasProbeModes {
+			settings.ProbeModes = nil
+		}
+	}
+	normalizeCodexAutoDegradationCheckSettings(&settings)
+	return &settings, nil
+}
+
 // ValidateCodexAutoDegradationCheckSettings 是保存路径的校验入口：
-// interval/block ≥ 1；models 必须非空、无重复且使用 GPT 模型名。
-// 库内成员在每轮探测前校验，保存设置不依赖外部数据服务可用性。
+// interval/block ≥ 1；probe_modes / probe_mode 合法且无重复；models 必须非空、无重复且使用 GPT 模型名。
 func ValidateCodexAutoDegradationCheckSettings(settings *CodexAutoDegradationCheckSettings) error {
 	if settings == nil {
 		return infraerrors.BadRequest("INVALID_CODEX_AUTO_DEGRADATION_CHECK_SETTINGS", "settings cannot be nil")
@@ -94,6 +140,42 @@ func ValidateCodexAutoDegradationCheckSettings(settings *CodexAutoDegradationChe
 	}
 	if settings.BlockMinutes < 1 {
 		return infraerrors.BadRequest("INVALID_CODEX_AUTO_DEGRADATION_CHECK_BLOCK", "block_minutes must be at least 1")
+	}
+	if settings.ProbeModes != nil {
+		if len(settings.ProbeModes) == 0 {
+			return infraerrors.BadRequest(
+				"INVALID_CODEX_AUTO_DEGRADATION_CHECK_PROBE_MODE",
+				"probe_modes must not be empty",
+			)
+		}
+		seenModes := make(map[string]struct{}, len(settings.ProbeModes))
+		for _, rawMode := range settings.ProbeModes {
+			parsed := parseCodexDegradationProbeModeStrict(rawMode)
+			if parsed == "" {
+				return infraerrors.BadRequest(
+					"INVALID_CODEX_AUTO_DEGRADATION_CHECK_PROBE_MODE",
+					"probe_modes must only contain lightweight, audio, or dubias",
+				)
+			}
+			if _, dup := seenModes[parsed]; dup {
+				return infraerrors.BadRequest(
+					"INVALID_CODEX_AUTO_DEGRADATION_CHECK_PROBE_MODE",
+					fmt.Sprintf("duplicate probe mode %q", parsed),
+				)
+			}
+			seenModes[parsed] = struct{}{}
+		}
+		if strings.TrimSpace(settings.ProbeMode) != "" && parseCodexDegradationProbeModeStrict(settings.ProbeMode) == "" {
+			return infraerrors.BadRequest(
+				"INVALID_CODEX_AUTO_DEGRADATION_CHECK_PROBE_MODE",
+				"probe_mode must be lightweight, audio, or dubias",
+			)
+		}
+	} else if normalizeCodexDegradationProbeMode(settings.ProbeMode) == "" {
+		return infraerrors.BadRequest(
+			"INVALID_CODEX_AUTO_DEGRADATION_CHECK_PROBE_MODE",
+			"probe_mode must be lightweight, audio, or dubias",
+		)
 	}
 	if settings.PassiveThreshold < 0 || settings.PassiveThreshold > codexAutoDegradationCheckMaxPassiveThreshold ||
 		(settings.PassiveEnabled && settings.PassiveThreshold < codexAutoDegradationCheckMinPassiveThreshold) {
@@ -127,8 +209,8 @@ func ValidateCodexAutoDegradationCheckSettings(settings *CodexAutoDegradationChe
 	return nil
 }
 
-// GetCodexAutoDegradationCheckSettings 读取运行器配置；key 缺失时返回默认值
-// （enabled=false），字段缺失/非法时逐项回退默认，保证运行器永远拿到可用配置。
+// GetCodexAutoDegradationCheckSettings 读取运行器配置；key 缺失时返回默认值，
+// 字段缺失/非法时逐项回退默认，保证运行器永远拿到可用配置。
 func (s *SettingService) GetCodexAutoDegradationCheckSettings(ctx context.Context) (*CodexAutoDegradationCheckSettings, error) {
 	defaults := DefaultCodexAutoDegradationCheckSettings()
 	if s == nil || s.settingRepo == nil {
@@ -141,15 +223,11 @@ func (s *SettingService) GetCodexAutoDegradationCheckSettings(ctx context.Contex
 		}
 		return nil, fmt.Errorf("get codex auto degradation check settings: %w", err)
 	}
-	if strings.TrimSpace(value) == "" {
-		return defaults, nil
-	}
-	settings := *defaults
-	if err := json.Unmarshal([]byte(value), &settings); err != nil {
+	settings, err := UnmarshalCodexAutoDegradationCheckSettings(value)
+	if err != nil {
 		return nil, fmt.Errorf("parse codex auto degradation check settings: %w", err)
 	}
-	normalizeCodexAutoDegradationCheckSettings(&settings)
-	return &settings, nil
+	return settings, nil
 }
 
 // GetCodexAutoDegradationCheckSettingsCached 返回自动/被动降智检测配置（30s 进程内缓存）。
@@ -212,6 +290,9 @@ func cloneCodexAutoDegradationCheckSettings(in CodexAutoDegradationCheckSettings
 	if in.Models != nil {
 		out.Models = append([]string(nil), in.Models...)
 	}
+	if in.ProbeModes != nil {
+		out.ProbeModes = append([]string(nil), in.ProbeModes...)
+	}
 	return out
 }
 
@@ -226,9 +307,31 @@ func normalizeCodexAutoDegradationCheckSettings(settings *CodexAutoDegradationCh
 	if len(settings.Models) == 0 {
 		settings.Models = defaults.Models
 	}
+	settings.ProbeModes = resolveEffectiveCodexProbeModes(settings.ProbeModes, settings.ProbeMode)
+	settings.ProbeMode = settings.ProbeModes[0]
 	if settings.PassiveThreshold < codexAutoDegradationCheckMinPassiveThreshold || settings.PassiveThreshold > codexAutoDegradationCheckMaxPassiveThreshold {
 		settings.PassiveThreshold = defaults.PassiveThreshold
 	}
+}
+
+func codexDegradationCircuitLeaseGrace(blockDuration time.Duration) time.Duration {
+	if blockDuration <= codexAutoDegradationMinCircuitLeaseGrace {
+		return codexAutoDegradationMinCircuitLeaseGrace
+	}
+	if blockDuration >= codexAutoDegradationMaxCircuitLeaseGrace {
+		return codexAutoDegradationMaxCircuitLeaseGrace
+	}
+	return blockDuration
+}
+
+func codexDegradationRecoveryRetryInterval(interval time.Duration) time.Duration {
+	if interval < time.Minute {
+		return time.Minute
+	}
+	if interval > codexAutoDegradationMaxRecoveryRetryDelay {
+		return codexAutoDegradationMaxRecoveryRetryDelay
+	}
+	return interval
 }
 
 // CodexAutoDegradationProbeResult 保留请求模型与该次探测的实际判定。
@@ -247,15 +350,20 @@ type CodexAutoDegradationProbeResult struct {
 	Reason             string   `json:"reason,omitempty"`
 }
 
-// CodexAutoDegradationCheckState 是保存在 accounts.extra 中的每账号调度状态。
+// CodexAutoDegradationCheckState 是保存在 accounts.extra 中的每账号调度与熔断状态。
 type CodexAutoDegradationCheckState struct {
-	Status       string                            `json:"status"`
-	CheckedAt    time.Time                         `json:"checked_at"`
-	NextCheckAt  time.Time                         `json:"next_check_at"`
-	BlockedUntil *time.Time                        `json:"blocked_until,omitempty"`
-	Models       []string                          `json:"models"`
-	Reason       string                            `json:"reason,omitempty"`
-	ProbeResults []CodexAutoDegradationProbeResult `json:"probe_results,omitempty"`
+	Status        string                            `json:"status"`
+	CheckedAt     time.Time                         `json:"checked_at"`
+	NextCheckAt   time.Time                         `json:"next_check_at"`
+	BlockedUntil  *time.Time                        `json:"blocked_until,omitempty"`
+	CircuitOpen   bool                              `json:"circuit_open,omitempty"`
+	RecoveredAt   *time.Time                        `json:"recovered_at,omitempty"`
+	ProbeMode     string                            `json:"probe_mode,omitempty"`
+	ProbeModes    []string                          `json:"probe_modes,omitempty"`
+	TriggerSource string                            `json:"trigger_source,omitempty"`
+	Models        []string                          `json:"models"`
+	Reason        string                            `json:"reason,omitempty"`
+	ProbeResults  []CodexAutoDegradationProbeResult `json:"probe_results,omitempty"`
 }
 
 // decodeCodexAutoDegradationCheckState 兼容两种载体：DB 读回的 map（JSON）
@@ -289,37 +397,59 @@ func decodeCodexAutoDegradationCheckState(extra map[string]any) *CodexAutoDegrad
 // 机器可读封锁原因。source 是本功能的识别标记；until_unix/error_message 与
 // 既有 TempUnsched 展示链路（tempUnschedStateFromStoredReason）字段对齐。
 type codexAutoDegradationCheckReasonPayload struct {
-	Source       string                            `json:"source"`
-	Status       string                            `json:"status"`
-	Models       []string                          `json:"models"`
-	ProbeResults []CodexAutoDegradationProbeResult `json:"probe_results,omitempty"`
-	UntilUnix    int64                             `json:"until_unix"`
-	ErrorMessage string                            `json:"error_message"`
+	Source        string                            `json:"source"`
+	Status        string                            `json:"status"`
+	CircuitOpen   bool                              `json:"circuit_open,omitempty"`
+	RecheckAtUnix int64                             `json:"recheck_at_unix,omitempty"`
+	Models        []string                          `json:"models"`
+	ProbeResults  []CodexAutoDegradationProbeResult `json:"probe_results,omitempty"`
+	UntilUnix     int64                             `json:"until_unix"`
+	ErrorMessage  string                            `json:"error_message"`
 }
 
-func buildCodexAutoDegradationCheckReason(status string, models []string, until time.Time, results []CodexAutoDegradationProbeResult) string {
+func buildCodexAutoDegradationCheckReason(
+	status string,
+	models []string,
+	until time.Time,
+	recheckAt time.Time,
+	circuitOpen bool,
+	results []CodexAutoDegradationProbeResult,
+) string {
 	message := fmt.Sprintf("auto degradation check: %s", status)
 	var details []string
 	for _, result := range results {
-		if result.Status != codexAutoDegradationStatusDegraded || result.PredictedModel == "" {
+		if result.Status != codexAutoDegradationStatusDegraded {
 			continue
 		}
-		detail := result.Model + " → " + result.PredictedModel
-		if result.Probability != nil {
-			detail += fmt.Sprintf(" (%.2f%%)", *result.Probability*100)
+		switch {
+		case result.PredictedModel != "":
+			detail := result.Model + " → " + result.PredictedModel
+			if result.Probability != nil {
+				detail += fmt.Sprintf(" (%.2f%%)", *result.Probability*100)
+			} else if result.Decision != "" {
+				detail += fmt.Sprintf(" [%s]", result.Decision)
+			}
+			details = append(details, detail)
+		case result.Reason != "":
+			details = append(details, result.Model+": "+result.Reason)
 		}
-		details = append(details, detail)
 	}
 	if len(details) > 0 {
 		message += ": " + strings.Join(details, "; ")
 	}
+	var recheckUnix int64
+	if !recheckAt.IsZero() {
+		recheckUnix = recheckAt.UTC().Unix()
+	}
 	payload := codexAutoDegradationCheckReasonPayload{
-		Source:       CodexAutoDegradationCheckReasonSource,
-		Status:       status,
-		Models:       models,
-		ProbeResults: results,
-		UntilUnix:    until.UTC().Unix(),
-		ErrorMessage: message,
+		Source:        CodexAutoDegradationCheckReasonSource,
+		Status:        status,
+		CircuitOpen:   circuitOpen,
+		RecheckAtUnix: recheckUnix,
+		Models:        models,
+		ProbeResults:  results,
+		UntilUnix:     until.UTC().Unix(),
+		ErrorMessage:  message,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -328,11 +458,32 @@ func buildCodexAutoDegradationCheckReason(status string, models []string, until 
 	return string(raw)
 }
 
-// IsCodexAutoDegradationCheckReason 报告一条 temp_unschedulable_reason 是否
-// 由本功能写入。只有带标记的封锁才允许被健康探测自动解除。
+func refreshCodexDegradationReasonLease(rawReason string, until time.Time, recheckAt time.Time) string {
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(rawReason), &payload); err != nil || len(payload) == 0 {
+		return BuildTempUnschedReasonPayload(CodexAutoDegradationCheckReasonSource, "degradation circuit breaker hold")
+	}
+	payload["until_unix"] = until.UTC().Unix()
+	payload["circuit_open"] = true
+	if !recheckAt.IsZero() {
+		payload["recheck_at_unix"] = recheckAt.UTC().Unix()
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return rawReason
+	}
+	return string(encoded)
+}
+
+// IsCodexAutoDegradationCheckReason 报告一条 temp_unschedulable_reason 是否由主动降智检测写入。
 func IsCodexAutoDegradationCheckReason(rawReason string) bool {
 	payload, ok := parseTempUnschedReasonPayload(rawReason)
 	return ok && payload.Source == CodexAutoDegradationCheckReasonSource
+}
+
+// IsCodexDegradationBlockReason 报告一条 temp_unschedulable_reason 是否由主动或被动降智检测写入。
+func IsCodexDegradationBlockReason(rawReason string) bool {
+	return IsCodexAutoDegradationCheckReason(rawReason) || IsCodexPassiveDegradationReason(rawReason)
 }
 
 // codexAutoDegradationProbe 以账号自身的上游凭据执行一发降智探测并给出判定。
@@ -341,25 +492,57 @@ type codexAutoDegradationProbe interface {
 	ProbeCodexAutoDegradation(ctx context.Context, accountID int64, model string) (CodexDiagnosticVerdict, error)
 }
 
-// codexAutoDegradationGatewayProbe 是生产实现：走 OpenAIGatewayService 的
-// 号原生三份采样 + 官方 Dubias SDK 评分。
+type codexAutoDegradationConfigurableProbe interface {
+	ProbeCodexAutoDegradationWithOptions(
+		ctx context.Context,
+		accountID int64,
+		model string,
+		opts CodexAutoDegradationProbeOptions,
+	) (CodexDiagnosticVerdict, error)
+}
+
+type codexAutoDegradationPassiveResetter interface {
+	ResetCodexPassiveDegradationAccount(accountID int64)
+}
+
+// codexAutoDegradationGatewayProbe 是生产实现：支持轻量双信号探针、音频双信号探针及 Dubias 三份采样。
 type codexAutoDegradationGatewayProbe struct {
 	gateway *OpenAIGatewayService
 	timeout time.Duration
 }
 
 func (p *codexAutoDegradationGatewayProbe) ProbeCodexAutoDegradation(ctx context.Context, accountID int64, model string) (CodexDiagnosticVerdict, error) {
+	return p.ProbeCodexAutoDegradationWithOptions(ctx, accountID, model, CodexAutoDegradationProbeOptions{
+		Mode:                   CodexDegradationProbeModeLightweight,
+		RecoveryVerifyQuestion: true,
+	})
+}
+
+func (p *codexAutoDegradationGatewayProbe) ProbeCodexAutoDegradationWithOptions(
+	ctx context.Context,
+	accountID int64,
+	model string,
+	opts CodexAutoDegradationProbeOptions,
+) (CodexDiagnosticVerdict, error) {
 	if p == nil || p.gateway == nil {
 		return CodexDiagnosticVerdict{Status: codexAutoDegradationStatusFailed}, errors.New("codex degradation probe unavailable")
 	}
-	return RunCodexDubiasDiagnostic(ctx, p.gateway, nil, accountID, model, p.timeout), nil
+	return p.gateway.RunCodexLightweightDegradationProbe(ctx, accountID, model, opts, p.timeout), nil
 }
 
-// CodexAutoDegradationCheckService 是“自动降智检测”后台运行器：
-// 每个到期的 OpenAI oauth/setup-token 活跃账号顺序执行账号原生探测，
-// degraded → 临时停调 block_minutes（到点复查并续期），
-// normal → 解除本功能写入的封锁并按 interval_minutes 复检，
-// failed/uncertain → 不封锁、不解封，按 interval_minutes 重试。
+func (p *codexAutoDegradationGatewayProbe) ResetCodexPassiveDegradationAccount(accountID int64) {
+	if p == nil || p.gateway == nil {
+		return
+	}
+	p.gateway.ResetCodexPassiveDegradationAccount(accountID)
+}
+
+// CodexAutoDegradationCheckService 是“自动降智轮询 + 自动熔断自愈”后台运行器：
+//   - 健康池巡检（Enabled=true）：轮询所有正常、可调度且未限流的 OpenAI oauth/setup-token 账号；
+//   - 熔断池复检（AutoRecoverEnabled=true）：轮询已被降智熔断（主动或被动）的到期账号；
+//   - degraded → 按 CircuitBreakerEnabled 执行熔断停调（开启自动重启时附加租约保护防止裸放行）；
+//   - normal → 立即解除本功能（主动/被动）写入的熔断封锁，清零被动连续计数，自动重启恢复调度；
+//   - failed/uncertain → 健康账号不误封；已熔断账号在锁存模式下顺延保护租约并快速重测，不漏流量。
 type CodexAutoDegradationCheckService struct {
 	accountRepo      AccountRepository
 	settingService   *SettingService
@@ -381,6 +564,10 @@ type CodexAutoDegradationCheckService struct {
 
 type codexAutoDegradationCheckDueAccountLister interface {
 	ListDueCodexAutoDegradationCheckAccounts(ctx context.Context, now time.Time, limit int) ([]Account, error)
+}
+
+type codexAutoDegradationCheckPoolDueAccountLister interface {
+	ListDueCodexAutoDegradationCheckAccountsByMode(ctx context.Context, now time.Time, limit int, includeHealthy, includeRecovery bool) ([]Account, error)
 }
 
 func NewCodexAutoDegradationCheckService(
@@ -473,8 +660,8 @@ func (s *CodexAutoDegradationCheckService) runLoop() {
 	}
 }
 
-// RunDue 执行一轮到期账号检查；全程顺序执行，配合 cycleMu 保证同一账号
-// 任何时刻至多一发探测在飞。
+// RunDue 执行一轮到期账号检查（正常未限流巡检池 + 降智熔断恢复池）；
+// 全程顺序执行，配合 cycleMu 保证同一账号任何时刻至多一发探测在飞。
 func (s *CodexAutoDegradationCheckService) RunDue(ctx context.Context) error {
 	if s == nil || s.accountRepo == nil {
 		return nil
@@ -486,7 +673,7 @@ func (s *CodexAutoDegradationCheckService) RunDue(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !settings.Enabled {
+	if !settings.Enabled && !settings.AutoRecoverEnabled {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, codexAutoDegradationCheckRunTimeout)
@@ -511,15 +698,22 @@ func (s *CodexAutoDegradationCheckService) RunDue(ctx context.Context) error {
 	}
 	defer cadenceRelease()
 
-	now := s.currentTime()
-	accounts, err := s.listDueAccounts(ctx, now)
+	now := s.currentTime().UTC()
+	accounts, err := s.listDueAccounts(ctx, now, settings.Enabled, settings.AutoRecoverEnabled)
 	if err != nil {
 		return fmt.Errorf("list due codex auto degradation check accounts: %w", err)
 	}
 	due := make([]Account, 0, len(accounts))
 	for i := range accounts {
 		account := accounts[i]
-		if !codexAutoDegradationCheckEligible(&account) || !account.IsActive() {
+		eligible, isRecovery := codexAutoDegradationPollEligible(&account, now)
+		if !eligible {
+			continue
+		}
+		if isRecovery && !settings.AutoRecoverEnabled {
+			continue
+		}
+		if !isRecovery && !settings.Enabled {
 			continue
 		}
 		state := decodeCodexAutoDegradationCheckState(account.Extra)
@@ -529,6 +723,11 @@ func (s *CodexAutoDegradationCheckService) RunDue(ctx context.Context) error {
 		due = append(due, account)
 	}
 	sort.SliceStable(due, func(i, j int) bool {
+		leftRecovery := hasActiveCodexDegradationBlock(&due[i], now)
+		rightRecovery := hasActiveCodexDegradationBlock(&due[j], now)
+		if leftRecovery != rightRecovery {
+			return leftRecovery
+		}
 		left := decodeCodexAutoDegradationCheckState(due[i].Extra)
 		right := decodeCodexAutoDegradationCheckState(due[j].Extra)
 		leftUnset := left == nil || left.NextCheckAt.IsZero()
@@ -552,6 +751,14 @@ func (s *CodexAutoDegradationCheckService) RunDue(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
+		// 每处理一个账号前刷新一次配置缓存/设置：管理员在运行中途停用开关时立即停止后续探测。
+		latestSettings, latestErr := s.getSettings(ctx)
+		if latestErr == nil && latestSettings != nil {
+			if !latestSettings.Enabled && !latestSettings.AutoRecoverEnabled {
+				break
+			}
+			settings = latestSettings
+		}
 		if err := s.runAccountCheck(ctx, due[i].ID, settings); err != nil {
 			logger.LegacyPrintf("service.codex_auto_degradation_check", "account_check_failed: account_id=%d err=%v", due[i].ID, err)
 		}
@@ -559,13 +766,77 @@ func (s *CodexAutoDegradationCheckService) RunDue(ctx context.Context) error {
 	return nil
 }
 
-// codexAutoDegradationCheckEligible 即诊断面板使用的账号口径：
-// OpenAI 平台 + oauth/setup-token 类型。
+// codexAutoDegradationCheckEligible 即诊断面板的基础账号口径：
+// OpenAI 平台 + oauth/setup-token 类型 + 非影子账号。
 func codexAutoDegradationCheckEligible(account *Account) bool {
-	return account != nil && account.IsOpenAIOAuthLike()
+	return account != nil && account.IsOpenAIOAuthLike() && !account.IsShadow()
 }
 
-func (s *CodexAutoDegradationCheckService) listDueAccounts(ctx context.Context, now time.Time) ([]Account, error) {
+func hasActiveCodexDegradationBlock(account *Account, now time.Time) bool {
+	if account == nil || account.TempUnschedulableUntil == nil || !now.Before(*account.TempUnschedulableUntil) {
+		return false
+	}
+	return IsCodexDegradationBlockReason(account.TempUnschedulableReason)
+}
+
+func isAccountRateLimitedOrOverloadedAt(account *Account, now time.Time) (bool, time.Time) {
+	if account == nil {
+		return false, time.Time{}
+	}
+	var until time.Time
+	limited := false
+	if account.RateLimitResetAt != nil && now.Before(*account.RateLimitResetAt) {
+		limited = true
+		until = account.RateLimitResetAt.UTC()
+	}
+	if account.OverloadUntil != nil && now.Before(*account.OverloadUntil) {
+		limited = true
+		if account.OverloadUntil.After(until) {
+			until = account.OverloadUntil.UTC()
+		}
+	}
+	return limited, until
+}
+
+// codexAutoDegradationPollEligible 判断账号是否属于本轮自动轮询候选，并区分
+// “正常未限流健康池（isRecovery=false）”与“降智熔断待恢复池（isRecovery=true）”。
+func codexAutoDegradationPollEligible(account *Account, now time.Time) (eligible bool, isRecovery bool) {
+	if !codexAutoDegradationCheckEligible(account) || !account.IsActive() || !account.Schedulable {
+		return false, false
+	}
+	if account.AutoPauseOnExpired && account.ExpiresAt != nil && !now.Before(*account.ExpiresAt) {
+		return false, false
+	}
+	if account.SupportsQuotaLimits() && account.IsQuotaExceeded() {
+		return false, false
+	}
+	if limited, _ := isAccountRateLimitedOrOverloadedAt(account, now); limited {
+		return false, false
+	}
+	if account.TempUnschedulableUntil != nil && now.Before(*account.TempUnschedulableUntil) {
+		if IsCodexDegradationBlockReason(account.TempUnschedulableReason) {
+			return true, true
+		}
+		return false, false
+	}
+	return true, false
+}
+
+func (s *CodexAutoDegradationCheckService) listDueAccounts(
+	ctx context.Context,
+	now time.Time,
+	includeHealthy bool,
+	includeRecovery bool,
+) ([]Account, error) {
+	if poolLister, ok := s.accountRepo.(codexAutoDegradationCheckPoolDueAccountLister); ok {
+		return poolLister.ListDueCodexAutoDegradationCheckAccountsByMode(
+			ctx,
+			now,
+			codexAutoDegradationCheckMaxPerRun,
+			includeHealthy,
+			includeRecovery,
+		)
+	}
 	lister, ok := s.accountRepo.(codexAutoDegradationCheckDueAccountLister)
 	if !ok {
 		return nil, errors.New("account repository does not list due codex auto degradation check accounts")
@@ -587,14 +858,7 @@ func (s *CodexAutoDegradationCheckService) currentTime() time.Time {
 	return time.Now()
 }
 
-// runAccountCheck 对单个账号执行一次完整的“探测 → 判定 → 状态迁移”。
-// 状态机约定（见需求）：
-//   - 尚未到期（含未来 next_check_at）→ 直接跳过，不产生任何写入；
-//   - degraded → SetTempUnschedulable(now+block_minutes, 带标记 reason)，
-//     next_check_at = now+block_minutes，复查时仍降级则续期；
-//   - normal → 若当前封锁 reason 带本功能标记则解除，
-//     next_check_at = now+interval_minutes；
-//   - failed/uncertain → 不封锁、不解封，next_check_at = now+interval_minutes。
+// runAccountCheck 对单个账号执行一次完整的“资格复核 → 探测 → 熔断/重启状态迁移”。
 func (s *CodexAutoDegradationCheckService) runAccountCheck(ctx context.Context, accountID int64, settings *CodexAutoDegradationCheckSettings) error {
 	if s == nil || s.accountRepo == nil || settings == nil {
 		return nil
@@ -611,59 +875,207 @@ func (s *CodexAutoDegradationCheckService) runAccountCheck(ctx context.Context, 
 	if previous != nil && !previous.NextCheckAt.IsZero() && now.Before(previous.NextCheckAt) {
 		return nil
 	}
+
 	models := append([]string(nil), settings.Models...)
 	if len(models) == 0 {
 		models = DefaultCodexAutoDegradationCheckSettings().Models
 	}
+	probeModes := resolveEffectiveCodexProbeModes(settings.ProbeModes, settings.ProbeMode)
+	probeMode := probeModes[0]
 	interval := time.Duration(settings.IntervalMinutes) * time.Minute
+	if interval < time.Minute {
+		interval = time.Minute
+	}
+	blockDuration := time.Duration(settings.BlockMinutes) * time.Minute
+	if blockDuration < time.Minute {
+		blockDuration = time.Minute
+	}
 
-	status, reason, results := s.probeModels(ctx, accountID, models)
+	hasOwnBlock := hasActiveCodexDegradationBlock(account, now)
+	circuitLatchActive := settings.CircuitBreakerEnabled && settings.AutoRecoverEnabled
+
+	// 二次限流/过载守卫：仅对未限流账号发探测；若账号正处于降智锁存熔断且碰上 429/529，
+	// 推迟复检至限流结束并顺延熔断保护租约，防止限流刚结束时熔断租约已过期导致裸放行。
+	if limited, limitUntil := isAccountRateLimitedOrOverloadedAt(account, now); limited {
+		if hasOwnBlock && circuitLatchActive {
+			recheckAt := limitUntil
+			minRetry := now.Add(codexDegradationRecoveryRetryInterval(interval))
+			if recheckAt.Before(minRetry) {
+				recheckAt = minRetry
+			}
+			holdUntil := recheckAt.Add(codexDegradationCircuitLeaseGrace(blockDuration))
+			effectiveUntil := holdUntil
+			if account.TempUnschedulableUntil != nil && !account.TempUnschedulableUntil.Before(holdUntil) {
+				effectiveUntil = account.TempUnschedulableUntil.UTC()
+			} else {
+				refreshedReason := refreshCodexDegradationReasonLease(account.TempUnschedulableReason, holdUntil, recheckAt)
+				if err := s.accountRepo.SetTempUnschedulable(ctx, accountID, holdUntil, refreshedReason); err != nil {
+					return fmt.Errorf("extend circuit breaker lease on rate limit: %w", err)
+				}
+			}
+			deferredState := &CodexAutoDegradationCheckState{
+				Status:        codexAutoDegradationStatusDegraded,
+				CheckedAt:     now,
+				NextCheckAt:   recheckAt,
+				BlockedUntil:  &effectiveUntil,
+				CircuitOpen:   true,
+				ProbeMode:     probeMode,
+				ProbeModes:    probeModes,
+				TriggerSource: "rate_limit_deferred",
+				Models:        models,
+				Reason:        "rate_limited_deferred",
+			}
+			if previous != nil {
+				deferredState.ProbeResults = previous.ProbeResults
+			}
+			return s.accountRepo.UpdateExtra(ctx, accountID, map[string]any{CodexAutoDegradationCheckExtraKey: deferredState})
+		}
+		return nil
+	}
+
+	// 智能避让近期已被真实业务流量确认正常的健康账号，避免无意义消耗主动探测额度。
+	if !hasOwnBlock && settings.PassiveEnabled {
+		if passive := decodeCodexPassiveDegradationState(account.Extra); passive != nil &&
+			passive.Status == codexAutoDegradationStatusNormal &&
+			passive.ConsecutiveDegraded == 0 &&
+			!passive.ObservedAt.IsZero() {
+			passiveValidUntil := passive.ObservedAt.UTC().Add(interval)
+			if now.Before(passiveValidUntil) {
+				skippedState := &CodexAutoDegradationCheckState{
+					Status:        codexAutoDegradationStatusNormal,
+					CheckedAt:     passive.ObservedAt.UTC(),
+					NextCheckAt:   passiveValidUntil,
+					CircuitOpen:   false,
+					ProbeMode:     probeMode,
+					ProbeModes:    probeModes,
+					TriggerSource: "passive_recent_normal",
+					Models:        models,
+					Reason:        "passive_recent_normal",
+				}
+				if previous != nil && len(previous.ProbeResults) > 0 {
+					skippedState.ProbeResults = previous.ProbeResults
+				}
+				return s.accountRepo.UpdateExtra(ctx, accountID, map[string]any{CodexAutoDegradationCheckExtraKey: skippedState})
+			}
+		}
+	}
+
+	needsRecovery := hasOwnBlock || (previous != nil && previous.Status == codexAutoDegradationStatusDegraded)
+	status, reason, results := s.probeModelsWithOptions(ctx, accountID, models, CodexAutoDegradationProbeOptions{
+		Mode:                   probeMode,
+		Modes:                  probeModes,
+		NeedsRecovery:          needsRecovery,
+		RecoveryVerifyQuestion: settings.RecoveryVerifyQuestion,
+	})
+
 	state := &CodexAutoDegradationCheckState{
 		Status:       status,
 		CheckedAt:    now,
+		ProbeMode:    probeMode,
+		ProbeModes:   probeModes,
 		Models:       models,
 		Reason:       reason,
 		ProbeResults: results,
 	}
 	if previous != nil {
 		state.BlockedUntil = previous.BlockedUntil
+		state.CircuitOpen = previous.CircuitOpen
 	}
+
+	extraUpdates := map[string]any{}
 
 	switch status {
 	case codexAutoDegradationStatusDegraded:
-		until := now.Add(time.Duration(settings.BlockMinutes) * time.Minute)
-		// SetTempUnschedulable 是单调只延长：已有更晚的封锁（例如 503 规则的
-		// 长封锁）不会被缩短，reason 也不会被覆盖，标记语义保持成立。
-		if err := s.accountRepo.SetTempUnschedulable(ctx, accountID, until, buildCodexAutoDegradationCheckReason(status, models, until, results)); err != nil {
-			return fmt.Errorf("set temp unschedulable: %w", err)
+		recheckAt := now.Add(blockDuration)
+		if settings.CircuitBreakerEnabled {
+			holdUntil := recheckAt
+			if circuitLatchActive {
+				holdUntil = recheckAt.Add(codexDegradationCircuitLeaseGrace(blockDuration))
+			}
+			// SetTempUnschedulable 是单调只延长：已有更晚的封锁（例如 503 规则的长封锁）不会被缩短。
+			blockReason := buildCodexAutoDegradationCheckReason(status, models, holdUntil, recheckAt, circuitLatchActive, results)
+			if err := s.accountRepo.SetTempUnschedulable(ctx, accountID, holdUntil, blockReason); err != nil {
+				return fmt.Errorf("set temp unschedulable: %w", err)
+			}
+			state.BlockedUntil = &holdUntil
+			state.CircuitOpen = circuitLatchActive
+			state.NextCheckAt = recheckAt
+		} else {
+			state.CircuitOpen = false
+			state.NextCheckAt = now.Add(interval)
 		}
-		state.BlockedUntil = &until
-		state.NextCheckAt = until
+
 	case codexAutoDegradationStatusFailed, codexAutoDegradationStatusUncertain:
-		// 失败或证据不足不封锁、也不提前解除已有封锁。
-		state.NextCheckAt = now.Add(interval)
+		if hasOwnBlock && circuitLatchActive {
+			// 锁存熔断：临时错误（429/5xx/超时）或证据不足绝不解封漏流量；
+			// 若当前租约剩余时间不足以覆盖下次复检+保护余量，则顺延租约。
+			recheckAt := now.Add(codexDegradationRecoveryRetryInterval(interval))
+			holdUntil := recheckAt.Add(codexDegradationCircuitLeaseGrace(blockDuration))
+			effectiveUntil := holdUntil
+			if account.TempUnschedulableUntil != nil && !account.TempUnschedulableUntil.Before(holdUntil) {
+				effectiveUntil = account.TempUnschedulableUntil.UTC()
+			} else {
+				refreshedReason := refreshCodexDegradationReasonLease(account.TempUnschedulableReason, holdUntil, recheckAt)
+				if err := s.accountRepo.SetTempUnschedulable(ctx, accountID, holdUntil, refreshedReason); err != nil {
+					return fmt.Errorf("extend circuit breaker lease on transient failure: %w", err)
+				}
+			}
+			state.BlockedUntil = &effectiveUntil
+			state.CircuitOpen = true
+			state.NextCheckAt = recheckAt
+		} else {
+			state.NextCheckAt = now.Add(interval)
+		}
+
 	case codexAutoDegradationStatusNormal:
 		state.NextCheckAt = now.Add(interval)
-		if account.TempUnschedulableUntil != nil &&
-			(IsCodexAutoDegradationCheckReason(account.TempUnschedulableReason) || IsCodexPassiveDegradationReason(account.TempUnschedulableReason)) {
+		state.CircuitOpen = false
+		if account.TempUnschedulableUntil != nil && IsCodexDegradationBlockReason(account.TempUnschedulableReason) {
 			if s.rateLimitService == nil {
 				return errors.New("rate limit service unavailable for clearing auto degradation block")
 			}
-			// 用 RateLimitService 清除：它同时清掉 Redis 临时停调缓存与
-			// 本功能从未写入的模型级限流，保证调度器立刻看到恢复。
+			// 通过 RateLimitService 清除 DB 与 Redis 临时停调缓存，保证调度器立即自动重启恢复该账号。
 			if err := s.rateLimitService.ClearTempUnschedulable(ctx, accountID); err != nil {
 				return fmt.Errorf("clear temp unschedulable: %w", err)
 			}
 			state.BlockedUntil = nil
+			state.RecoveredAt = &now
+		}
+		if resetter, ok := s.probe.(codexAutoDegradationPassiveResetter); ok {
+			resetter.ResetCodexPassiveDegradationAccount(accountID)
+		}
+		if passive := decodeCodexPassiveDegradationState(account.Extra); passive != nil &&
+			(passive.Status == codexAutoDegradationStatusDegraded || passive.ConsecutiveDegraded > 0 || passive.BlockedUntil != nil) {
+			passive.Status = codexAutoDegradationStatusNormal
+			passive.ConsecutiveDegraded = 0
+			passive.BlockedUntil = nil
+			passive.ObservedAt = now
+			passive.Reason = "active_probe_recovered"
+			passive.Detail = "主动探针复测通过，已自动解除降智熔断并恢复调度"
+			extraUpdates[CodexPassiveDegradationExtraKey] = passive
 		}
 	}
-	return s.accountRepo.UpdateExtra(ctx, accountID, map[string]any{CodexAutoDegradationCheckExtraKey: state})
+
+	extraUpdates[CodexAutoDegradationCheckExtraKey] = state
+	return s.accountRepo.UpdateExtra(ctx, accountID, extraUpdates)
 }
 
-// probeModels 顺序探测全部配置模型并合并判定：
+func (s *CodexAutoDegradationCheckService) probeModels(ctx context.Context, accountID int64, models []string) (string, string, []CodexAutoDegradationProbeResult) {
+	return s.probeModelsWithOptions(ctx, accountID, models, CodexAutoDegradationProbeOptions{
+		Mode:                   CodexDegradationProbeModeLightweight,
+		RecoveryVerifyQuestion: true,
+	})
+}
+
+// probeModelsWithOptions 顺序探测全部配置模型并合并判定：
 // 任一 degraded → degraded；否则任一 failed → failed；否则任一 uncertain →
 // uncertain；全 normal → normal。
-func (s *CodexAutoDegradationCheckService) probeModels(ctx context.Context, accountID int64, models []string) (string, string, []CodexAutoDegradationProbeResult) {
+func (s *CodexAutoDegradationCheckService) probeModelsWithOptions(
+	ctx context.Context,
+	accountID int64,
+	models []string,
+	opts CodexAutoDegradationProbeOptions,
+) (string, string, []CodexAutoDegradationProbeResult) {
 	results := make([]CodexAutoDegradationProbeResult, 0, len(models))
 	var degraded []string
 	var failures []string
@@ -677,7 +1089,11 @@ func (s *CodexAutoDegradationCheckService) probeModels(ctx context.Context, acco
 			verdict = CodexDiagnosticVerdict{Status: codexAutoDegradationStatusFailed, Reason: "probe_unavailable"}
 		default:
 			var err error
-			verdict, err = s.probe.ProbeCodexAutoDegradation(ctx, accountID, model)
+			if configurable, ok := s.probe.(codexAutoDegradationConfigurableProbe); ok {
+				verdict, err = configurable.ProbeCodexAutoDegradationWithOptions(ctx, accountID, model, opts)
+			} else {
+				verdict, err = s.probe.ProbeCodexAutoDegradation(ctx, accountID, model)
+			}
 			if err != nil {
 				verdict = CodexDiagnosticVerdict{Status: codexAutoDegradationStatusFailed, Reason: probeFailureMessage(err)}
 			}

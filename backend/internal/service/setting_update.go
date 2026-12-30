@@ -507,9 +507,7 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 			return nil, err
 		}
 		toSave := cloneCodexAutoDegradationCheckSettings(*settings.CodexAutoDegradationCheck)
-		if toSave.PassiveThreshold == 0 {
-			toSave.PassiveThreshold = codexAutoDegradationCheckDefaultPassiveThreshold
-		}
+		normalizeCodexAutoDegradationCheckSettings(&toSave)
 		blob, err := json.Marshal(&toSave)
 		if err != nil {
 			return nil, fmt.Errorf("marshal codex auto degradation check settings: %w", err)

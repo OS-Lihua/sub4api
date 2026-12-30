@@ -4548,7 +4548,8 @@
                     </div>
                     <Toggle
                       id="codex-auto-degradation-enabled"
-                      v-model="form.codex_auto_degradation_check.enabled"
+                      :model-value="form.codex_auto_degradation_check.enabled"
+                      @update:model-value="handleCodexAutoDegradationEnabledChange"
                     />
                   </div>
                   <div class="mt-4 grid gap-4 sm:grid-cols-2">
@@ -4589,6 +4590,29 @@
                   </div>
                   <div class="mt-4">
                     <label class="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                      {{ t("admin.settings.gatewayForwarding.codexAutoDegradationProbeMode") }}
+                    </label>
+                    <p class="mb-2 text-xs text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.gatewayForwarding.codexAutoDegradationProbeModeDesc") }}
+                    </p>
+                    <div class="flex flex-wrap gap-x-6 gap-y-2">
+                      <label
+                        v-for="opt in codexProbeModeChoices"
+                        :key="opt.value"
+                        class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300"
+                      >
+                        <input
+                          type="checkbox"
+                          :checked="form.codex_auto_degradation_check.probe_modes.includes(opt.value)"
+                          :disabled="saving"
+                          @change="toggleCodexAutoDegradationProbeMode(opt.value, $event)"
+                        />
+                        <span>{{ opt.label }}</span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="mt-4">
+                    <label class="mb-1 block text-sm font-medium text-gray-700 dark:text-gray-300">
                       {{ t("admin.settings.gatewayForwarding.codexAutoDegradationModels") }}
                     </label>
                     <p class="mb-2 text-xs text-gray-500 dark:text-gray-400">
@@ -4614,6 +4638,65 @@
                       >
                         {{ t("admin.settings.gatewayForwarding.codexAutoDegradationModelsEmpty") }}
                       </span>
+                    </div>
+                  </div>
+                  <!-- 降智自动熔断与探针自动重启（支持独立启停） -->
+                  <div class="mt-5 border-t border-gray-100 pt-4 dark:border-dark-700">
+                    <div class="grid gap-4 sm:grid-cols-2">
+                      <div class="flex items-center justify-between gap-4">
+                        <div class="min-w-0">
+                          <h4 class="text-sm font-semibold text-gray-900 dark:text-white">
+                            {{ t("admin.settings.gatewayForwarding.codexCircuitBreakerEnabled") }}
+                          </h4>
+                          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                            {{ t("admin.settings.gatewayForwarding.codexCircuitBreakerEnabledDesc") }}
+                          </p>
+                        </div>
+                        <Toggle
+                          id="codex-circuit-breaker-enabled"
+                          v-model="form.codex_auto_degradation_check.circuit_breaker_enabled"
+                          :disabled="saving"
+                        />
+                      </div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div class="min-w-0">
+                          <h4 class="text-sm font-semibold text-gray-900 dark:text-white">
+                            {{ t("admin.settings.gatewayForwarding.codexAutoRecoverEnabled") }}
+                          </h4>
+                          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                            {{ t("admin.settings.gatewayForwarding.codexAutoRecoverEnabledDesc") }}
+                          </p>
+                        </div>
+                        <Toggle
+                          id="codex-auto-recover-enabled"
+                          v-model="form.codex_auto_degradation_check.auto_recover_enabled"
+                          :disabled="saving"
+                        />
+                      </div>
+                    </div>
+                    <div
+                      v-if="
+                        form.codex_auto_degradation_check.probe_modes.includes('lightweight') ||
+                        form.codex_auto_degradation_check.probe_modes.includes('audio')
+                      "
+                      class="mt-3 flex items-center justify-between gap-4"
+                    >
+                      <div class="min-w-0">
+                        <label
+                          class="block text-sm font-medium text-gray-700 dark:text-gray-300"
+                          for="codex-recovery-verify-question"
+                        >
+                          {{ t("admin.settings.gatewayForwarding.codexRecoveryVerifyQuestion") }}
+                        </label>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                          {{ t("admin.settings.gatewayForwarding.codexRecoveryVerifyQuestionDesc") }}
+                        </p>
+                      </div>
+                      <Toggle
+                        id="codex-recovery-verify-question"
+                        v-model="form.codex_auto_degradation_check.recovery_verify_question"
+                        :disabled="saving || !form.codex_auto_degradation_check.auto_recover_enabled"
+                      />
                     </div>
                   </div>
                   <!-- 实时被动降智检测（HTTP 响应头 + top_p 双信号） -->
@@ -4666,7 +4749,7 @@
                         <Toggle
                           id="codex-passive-degradation-block-enabled"
                           v-model="form.codex_auto_degradation_check.passive_block_enabled"
-                          :disabled="saving || !form.codex_auto_degradation_check.passive_enabled"
+                          :disabled="saving || !form.codex_auto_degradation_check.passive_enabled || !form.codex_auto_degradation_check.circuit_breaker_enabled"
                         />
                       </div>
                     </div>
@@ -10215,6 +10298,11 @@ const form = reactive<SettingsForm>({
     interval_minutes: 10,
     block_minutes: 30,
     models: ["gpt-6.1-sol"],
+    probe_mode: "lightweight",
+    probe_modes: ["lightweight"],
+    circuit_breaker_enabled: true,
+    auto_recover_enabled: false,
+    recovery_verify_question: true,
     passive_enabled: true,
     passive_threshold: 3,
     passive_block_enabled: true,
@@ -11148,19 +11236,39 @@ const codexFingerprintNoRequired = computed(
   () => !codexFingerprintRows.value.some((r) => r.required),
 );
 
-// 自动降智检测：可选模型来自指纹库版本接口；当前已选但不在库中的模型
-// 同样保留在选项里，否则已保存的选择会从界面上消失、无法取消。
+// 自动降智检测：内置常用 Codex 前沿模型 + 指纹库候选 + 已选模型去重合并，
+// 确保离线或未加载指纹库时也可直接勾选 gpt-6.3-astra / gpt-6.1-sol 等模型。
+const CODEX_BUILTIN_DIAGNOSTIC_MODELS = [
+  "gpt-6.3-astra",
+  "gpt-6.2-astra",
+  "gpt-6-astra",
+  "gpt-6.2-sol",
+  "gpt-6.1-sol",
+];
 const codexAutoDegradationFingerprintModels = ref<string[]>([]);
 const codexAutoDegradationModelChoices = computed<string[]>(() => {
   const selected = Array.isArray(form.codex_auto_degradation_check?.models)
     ? form.codex_auto_degradation_check.models
     : [];
   const merged: string[] = [];
-  for (const model of [...codexAutoDegradationFingerprintModels.value, ...selected]) {
+  for (const model of [
+    ...CODEX_BUILTIN_DIAGNOSTIC_MODELS,
+    ...codexAutoDegradationFingerprintModels.value,
+    ...selected,
+  ]) {
     if (model && !merged.includes(model)) merged.push(model);
   }
   return merged;
 });
+
+function handleCodexAutoDegradationEnabledChange(nextEnabled: boolean) {
+  const prevEnabled = form.codex_auto_degradation_check.enabled;
+  form.codex_auto_degradation_check.enabled = nextEnabled;
+  // 开启自动轮询时默认同步开启熔断自动重启（管理员仍可单独关闭自动重启）。
+  if (!prevEnabled && nextEnabled && form.codex_auto_degradation_check.circuit_breaker_enabled) {
+    form.codex_auto_degradation_check.auto_recover_enabled = true;
+  }
+}
 
 function toggleCodexAutoDegradationModel(model: string, event: Event) {
   const checked = (event.target as HTMLInputElement).checked;
@@ -11173,12 +11281,50 @@ function toggleCodexAutoDegradationModel(model: string, event: Event) {
   form.codex_auto_degradation_check.models = [...models];
 }
 
+const CODEX_CANONICAL_PROBE_MODES = ["lightweight", "audio", "dubias"] as const;
+type CodexProbeModeOption = (typeof CODEX_CANONICAL_PROBE_MODES)[number];
+
+const codexProbeModeChoices = computed<Array<{ value: CodexProbeModeOption; label: string }>>(() => [
+  {
+    value: "lightweight",
+    label: t("admin.settings.gatewayForwarding.codexProbeModeLightweight"),
+  },
+  {
+    value: "audio",
+    label: t("admin.settings.gatewayForwarding.codexProbeModeAudio"),
+  },
+  {
+    value: "dubias",
+    label: t("admin.settings.gatewayForwarding.codexProbeModeDubias"),
+  },
+]);
+
+function toggleCodexAutoDegradationProbeMode(mode: CodexProbeModeOption, event: Event) {
+  const checked = (event.target as HTMLInputElement).checked;
+  const current = new Set(form.codex_auto_degradation_check.probe_modes ?? []);
+  if (checked) {
+    current.add(mode);
+  } else {
+    current.delete(mode);
+  }
+  const ordered = CODEX_CANONICAL_PROBE_MODES.filter((item) => current.has(item));
+  form.codex_auto_degradation_check.probe_modes = ordered;
+  if (ordered.length > 0) {
+    form.codex_auto_degradation_check.probe_mode = ordered[0];
+  }
+}
+
 function normalizeCodexAutoDegradationCheck(value: unknown): CodexAutoDegradationCheckSettings {
   const fallback: CodexAutoDegradationCheckSettings = {
     enabled: false,
     interval_minutes: 10,
     block_minutes: 30,
     models: ["gpt-6.1-sol"],
+    probe_mode: "lightweight",
+    probe_modes: ["lightweight"],
+    circuit_breaker_enabled: true,
+    auto_recover_enabled: false,
+    recovery_verify_question: true,
     passive_enabled: true,
     passive_threshold: 3,
     passive_block_enabled: true,
@@ -11188,6 +11334,24 @@ function normalizeCodexAutoDegradationCheck(value: unknown): CodexAutoDegradatio
   const interval = Math.floor(Number(source.interval_minutes));
   const block = Math.floor(Number(source.block_minutes));
   const passiveThreshold = Math.floor(Number(source.passive_threshold));
+  const rawMode = String(source.probe_mode || "").trim().toLowerCase();
+  const singleMode: CodexProbeModeOption =
+    rawMode === "lightweight" || rawMode === "audio" || rawMode === "dubias"
+      ? rawMode
+      : fallback.probe_mode;
+  const modeSet = new Set<CodexProbeModeOption>();
+  if (Array.isArray(source.probe_modes)) {
+    for (const item of source.probe_modes) {
+      const m = String(item || "").trim().toLowerCase();
+      if (m === "lightweight" || m === "audio" || m === "dubias") {
+        modeSet.add(m);
+      }
+    }
+  }
+  if (modeSet.size === 0) {
+    modeSet.add(singleMode);
+  }
+  const probeModes = CODEX_CANONICAL_PROBE_MODES.filter((item) => modeSet.has(item));
   return {
     enabled: Boolean(source.enabled),
     interval_minutes: Number.isFinite(interval) && interval >= 1 ? interval : fallback.interval_minutes,
@@ -11196,6 +11360,20 @@ function normalizeCodexAutoDegradationCheck(value: unknown): CodexAutoDegradatio
       Array.isArray(source.models) && source.models.length > 0
         ? source.models.map((model) => String(model)).filter(Boolean)
         : fallback.models,
+    probe_mode: probeModes[0],
+    probe_modes: probeModes,
+    circuit_breaker_enabled:
+      typeof source.circuit_breaker_enabled === "boolean"
+        ? source.circuit_breaker_enabled
+        : fallback.circuit_breaker_enabled,
+    auto_recover_enabled:
+      typeof source.auto_recover_enabled === "boolean"
+        ? source.auto_recover_enabled
+        : Boolean(source.enabled),
+    recovery_verify_question:
+      typeof source.recovery_verify_question === "boolean"
+        ? source.recovery_verify_question
+        : fallback.recovery_verify_question,
     passive_enabled: typeof source.passive_enabled === "boolean" ? source.passive_enabled : fallback.passive_enabled,
     passive_threshold:
       Number.isFinite(passiveThreshold) && passiveThreshold >= 1 && passiveThreshold <= 20
@@ -11209,10 +11387,26 @@ function normalizeCodexAutoDegradationCheck(value: unknown): CodexAutoDegradatio
 }
 
 // 提交前只做去空白/去重与数值规整（NaN→0），不静默修复 0 或空数组：
-// 非法值交给后端校验，换取明确的错误信息。
+// 非法值（含未勾选任何探针模式）交给后端校验，换取明确的错误信息。
 function sanitizeCodexAutoDegradationCheck(value: unknown): CodexAutoDegradationCheckSettings {
   const source: Partial<CodexAutoDegradationCheckSettings> =
     value && typeof value === "object" ? (value as Partial<CodexAutoDegradationCheckSettings>) : {};
+  const modeSet = new Set<CodexProbeModeOption>();
+  if (Array.isArray(source.probe_modes)) {
+    for (const item of source.probe_modes) {
+      const m = String(item || "").trim().toLowerCase();
+      if (m === "lightweight" || m === "audio" || m === "dubias") {
+        modeSet.add(m);
+      }
+    }
+  } else if (typeof source.probe_mode === "string") {
+    const m = source.probe_mode.trim().toLowerCase();
+    if (m === "lightweight" || m === "audio" || m === "dubias") {
+      modeSet.add(m);
+    }
+  }
+  const probeModes = CODEX_CANONICAL_PROBE_MODES.filter((item) => modeSet.has(item));
+  const primaryMode: CodexProbeModeOption = probeModes[0] ?? "lightweight";
   return {
     enabled: Boolean(source.enabled),
     interval_minutes: Math.floor(Number(source.interval_minutes)) || 0,
@@ -11220,6 +11414,11 @@ function sanitizeCodexAutoDegradationCheck(value: unknown): CodexAutoDegradation
     models: Array.isArray(source.models)
       ? [...new Set(source.models.map((model) => String(model).trim()).filter(Boolean))]
       : [],
+    probe_mode: primaryMode,
+    probe_modes: probeModes,
+    circuit_breaker_enabled: Boolean(source.circuit_breaker_enabled),
+    auto_recover_enabled: Boolean(source.auto_recover_enabled),
+    recovery_verify_question: Boolean(source.recovery_verify_question),
     passive_enabled: Boolean(source.passive_enabled),
     passive_threshold: Math.floor(Number(source.passive_threshold)) || 0,
     passive_block_enabled: Boolean(source.passive_block_enabled),

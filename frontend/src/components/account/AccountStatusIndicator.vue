@@ -323,37 +323,50 @@ const isTempUnschedulable = computed(() => {
   return new Date(props.account.temp_unschedulable_until) > new Date()
 })
 
-const autoDegradationProbeResults = computed<string[]>(() => {
-  if (!isTempUnschedulable.value || !props.account.temp_unschedulable_reason) return []
-
+const parsedTempUnschedReason = computed<Record<string, unknown> | null>(() => {
+  if (!isTempUnschedulable.value || !props.account.temp_unschedulable_reason) return null
   try {
     const reason: unknown = JSON.parse(props.account.temp_unschedulable_reason)
-    if (!reason || typeof reason !== 'object' || Array.isArray(reason)) return []
-
-    const payload = reason as Record<string, unknown>
-    if (payload.source === 'passive_degradation_check') {
-      const model = typeof payload.model === 'string' ? payload.model.trim() : ''
-      const count = typeof payload.consecutive_degraded === 'number' ? payload.consecutive_degraded : 0
-      const threshold = typeof payload.threshold === 'number' && payload.threshold > 0 ? payload.threshold : 3
-      const signalReason = typeof payload.reason === 'string' ? payload.reason.trim() : ''
-      const parts: string[] = []
-      if (model) parts.push(model)
-      if (count > 0) parts.push(`${count}/${threshold}`)
-      if (signalReason) parts.push(signalReason)
-      return parts.length > 0 ? [parts.join(' · ')] : []
-    }
-    if (payload.source !== 'auto_degradation_check' || !Array.isArray(payload.probe_results)) return []
-
-    return payload.probe_results.flatMap((entry: unknown) => {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return []
-      const probe = entry as Record<string, unknown>
-      const model = typeof probe.model === 'string' ? probe.model.trim() : ''
-      const predictedModel = typeof probe.predicted_model === 'string' ? probe.predicted_model.trim() : ''
-      return model && predictedModel ? [`${model} → ${predictedModel}`] : []
-    })
+    if (!reason || typeof reason !== 'object' || Array.isArray(reason)) return null
+    return reason as Record<string, unknown>
   } catch {
-    return []
+    return null
   }
+})
+
+const isDegradationCircuitOpen = computed(() => {
+  const payload = parsedTempUnschedReason.value
+  if (!payload) return false
+  return (
+    (payload.source === 'auto_degradation_check' || payload.source === 'passive_degradation_check') &&
+    payload.circuit_open === true
+  )
+})
+
+const autoDegradationProbeResults = computed<string[]>(() => {
+  const payload = parsedTempUnschedReason.value
+  if (!payload) return []
+
+  if (payload.source === 'passive_degradation_check') {
+    const model = typeof payload.model === 'string' ? payload.model.trim() : ''
+    const count = typeof payload.consecutive_degraded === 'number' ? payload.consecutive_degraded : 0
+    const threshold = typeof payload.threshold === 'number' && payload.threshold > 0 ? payload.threshold : 3
+    const signalReason = typeof payload.reason === 'string' ? payload.reason.trim() : ''
+    const parts: string[] = []
+    if (model) parts.push(model)
+    if (count > 0) parts.push(`${count}/${threshold}`)
+    if (signalReason) parts.push(signalReason)
+    return parts.length > 0 ? [parts.join(' · ')] : []
+  }
+  if (payload.source !== 'auto_degradation_check' || !Array.isArray(payload.probe_results)) return []
+
+  return payload.probe_results.flatMap((entry: unknown) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return []
+    const probe = entry as Record<string, unknown>
+    const model = typeof probe.model === 'string' ? probe.model.trim() : ''
+    const predictedModel = typeof probe.predicted_model === 'string' ? probe.predicted_model.trim() : ''
+    return model && predictedModel ? [`${model} → ${predictedModel}`] : []
+  })
 })
 
 type PassiveDegradationSignalView = {
@@ -369,6 +382,7 @@ const passiveDegradationSignal = computed<PassiveDegradationSignalView | null>((
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const state = raw as Record<string, unknown>
   if (state.status !== 'degraded') return null
+  if (state.blocked_until) return null
   const consecutive = typeof state.consecutive_degraded === 'number' ? state.consecutive_degraded : 0
   if (consecutive <= 0) return null
   const threshold = typeof state.threshold === 'number' && state.threshold > 0 ? state.threshold : 3
@@ -413,6 +427,13 @@ const overloadCountdown = computed(() => {
 
 const tempUnschedRecoveryText = computed(() => {
   if (!isTempUnschedulable.value || !props.account.temp_unschedulable_until) return ''
+  const payload = parsedTempUnschedReason.value
+  if (isDegradationCircuitOpen.value && payload && typeof payload.recheck_at_unix === 'number' && payload.recheck_at_unix > 0) {
+    const recheckIso = new Date(payload.recheck_at_unix * 1000).toISOString()
+    return t('admin.accounts.status.degradationRecheckAt', {
+      time: formatDateTime(recheckIso)
+    })
+  }
   return t('admin.accounts.status.tempUnschedulableUntil', {
     time: formatDateTime(props.account.temp_unschedulable_until)
   })
@@ -444,6 +465,9 @@ const statusText = computed(() => {
     return t('admin.accounts.status.error')
   }
   if (isTempUnschedulable.value) {
+    if (isDegradationCircuitOpen.value) {
+      return t('admin.accounts.status.degradationCircuitBroken')
+    }
     return t('admin.accounts.status.tempUnschedulable')
   }
   if (props.account.status !== 'active') {

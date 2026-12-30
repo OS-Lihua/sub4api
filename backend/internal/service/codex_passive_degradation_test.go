@@ -180,13 +180,17 @@ func TestCodexPassiveDegradationTrackerStreakBlockAndRecovery(t *testing.T) {
 		Status:   StatusActive,
 	}
 	settings := CodexAutoDegradationCheckSettings{
-		Enabled:             false,
-		IntervalMinutes:     10,
-		BlockMinutes:        30,
-		Models:              []string{"gpt-6.1-sol"},
-		PassiveEnabled:      true,
-		PassiveThreshold:    3,
-		PassiveBlockEnabled: true,
+		Enabled:                false,
+		IntervalMinutes:        10,
+		BlockMinutes:           30,
+		Models:                 []string{"gpt-6.1-sol"},
+		ProbeMode:              CodexDegradationProbeModeLightweight,
+		CircuitBreakerEnabled:  true,
+		AutoRecoverEnabled:     false,
+		RecoveryVerifyQuestion: true,
+		PassiveEnabled:         true,
+		PassiveThreshold:       3,
+		PassiveBlockEnabled:    true,
 	}
 
 	degObs := EvaluateCodexPassiveDegradation(
@@ -309,10 +313,90 @@ func TestOpenAIGatewayObserveCodexPassiveDegradation_Integration(t *testing.T) {
 	repo.mu.Lock()
 	call := repo.setCalls[0]
 	st := decodeCodexPassiveDegradationState(repo.accounts[77].Extra)
+	autoSt := decodeCodexAutoDegradationCheckState(repo.accounts[77].Extra)
 	repo.mu.Unlock()
 	require.Equal(t, int64(77), call.accountID)
 	require.True(t, IsCodexPassiveDegradationReason(call.reason))
 	require.NotNil(t, st)
 	require.Equal(t, 2, st.ConsecutiveDegraded)
 	require.Equal(t, "safety_buffering_absent_and_top_p_098", st.Reason)
+	require.NotNil(t, autoSt, "passive block must also seed next_check_at for active recovery")
+	require.Equal(t, "degraded", autoSt.Status)
+	require.False(t, autoSt.NextCheckAt.IsZero())
+}
+
+func TestCodexPassiveDegradationTrackerCircuitLatchAndExternalReset(t *testing.T) {
+	baseTime := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	now := baseTime
+	tracker := newCodexPassiveDegradationTracker()
+	tracker.now = func() time.Time { return now }
+
+	account := &Account{
+		ID:          88,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+	}
+	settings := CodexAutoDegradationCheckSettings{
+		Enabled:                false,
+		IntervalMinutes:        10,
+		BlockMinutes:           30,
+		Models:                 []string{"gpt-6.3-astra"},
+		ProbeMode:              CodexDegradationProbeModeLightweight,
+		CircuitBreakerEnabled:  true,
+		AutoRecoverEnabled:     true,
+		RecoveryVerifyQuestion: true,
+		PassiveEnabled:         true,
+		PassiveThreshold:       2,
+		PassiveBlockEnabled:    true,
+	}
+
+	degObs := EvaluateCodexPassiveDegradation(
+		"gpt-6.3-astra",
+		"gpt-6.3-astra",
+		http.Header{"X-Request-Id": []string{"req_cb_1"}},
+		CodexPassiveTransportHTTP,
+		float64Ptr(0.98),
+		false,
+	)
+	require.NotNil(t, degObs)
+
+	_ = tracker.record(account, degObs, settings)
+	tr2 := tracker.record(account, degObs, settings)
+	require.True(t, tr2.shouldBlock)
+	require.True(t, tr2.circuitOpen)
+	require.Equal(t, baseTime.Add(30*time.Minute), tr2.recheckAt)
+	require.Equal(t, baseTime.Add(45*time.Minute), tr2.blockUntil, "circuit latch adds 15m protection grace beyond recheckAt")
+
+	// While circuit latch is active, an in-flight passive normal resets streak but leaves recovery to active probe
+	account.TempUnschedulableUntil = &tr2.blockUntil
+	account.TempUnschedulableReason = tr2.blockReason
+	normObs := EvaluateCodexPassiveDegradation(
+		"gpt-6.3-astra",
+		"gpt-6.3-astra",
+		http.Header{"X-Codex-Safety-Buffering-Enabled": []string{"true"}},
+		CodexPassiveTransportHTTP,
+		float64Ptr(1.0),
+		false,
+	)
+	trInFlightNorm := tracker.record(account, normObs, settings)
+	require.False(t, trInFlightNorm.shouldUnblock, "active recovery probe must certify recovery when AutoRecoverEnabled is true")
+	require.Equal(t, 0, trInFlightNorm.state.ConsecutiveDegraded)
+
+	// Re-trip, observe persisted block on snapshot, then simulate external clear (admin manual recover)
+	account.TempUnschedulableUntil = nil
+	account.TempUnschedulableReason = ""
+	_ = tracker.record(account, degObs, settings)
+	trRetrip := tracker.record(account, degObs, settings)
+	require.True(t, trRetrip.shouldBlock)
+	account.TempUnschedulableUntil = &trRetrip.blockUntil
+	account.TempUnschedulableReason = trRetrip.blockReason
+	_ = tracker.record(account, degObs, settings) // snapshot confirms persisted block
+
+	account.TempUnschedulableUntil = nil
+	account.TempUnschedulableReason = ""
+	trAfterManualClear := tracker.record(account, degObs, settings)
+	require.Equal(t, 1, trAfterManualClear.state.ConsecutiveDegraded, "external unblock must reset stale streak before counting new hit")
+	require.False(t, trAfterManualClear.shouldBlock)
 }
