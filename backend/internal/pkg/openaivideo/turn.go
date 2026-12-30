@@ -585,7 +585,14 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 
 const maxUsageAggregationDepth = 8
 
-func restoreFinalResponseRequestSettings(final *ojson.Doc, body []byte, _ ojson.Result) error {
+func restoreFinalResponseRequestSettings(final *ojson.Doc, body []byte, result ojson.Result) error {
+	// An internal WS continuation belongs to this inspection only. The
+	// caller submitted one standalone Responses request with no parent.
+	if result.Get("previous_response_id").Type == ojson.String {
+		if err := final.SetRaw("previous_response_id", "null"); err != nil {
+			return err
+		}
+	}
 	if err := final.SetRaw("tools", ojson.GetBytesNoCopy(body, "tools").Raw); err != nil {
 		return err
 	}

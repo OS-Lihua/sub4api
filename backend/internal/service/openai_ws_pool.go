@@ -86,9 +86,19 @@ type openAIWSAcquireRequest struct {
 	ForcePreferredConn bool
 	// PreserveSessionAffinity prefers unused slots before replacing live contexts.
 	PreserveSessionAffinity bool
+	// Optional isolation for internal turns tied to an exact upload credential.
+	// Never send this discriminator as an upstream header.
+	IsolationKey string
+}
+
+func (r openAIWSAcquireRequest) compatibility() openAIWSHandshakeCompatibilityKey {
+	key := normalizeOpenAIWSHandshakeCompatibility(r.Account, r.Headers)
+	key.isolationKey = r.IsolationKey
+	return key
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
+	isolationKey        string
 	betaFeatures        string
 	codexInstallationID string
 	sessionIDHyphen     string
@@ -1161,7 +1171,7 @@ func (p *openAIWSConnPool) acquire(ctx context.Context, req openAIWSAcquireReque
 
 retryAcquire:
 	accountID := req.Account.ID
-	compatibility := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	compatibility := req.compatibility()
 	routingAffinity := normalizeOpenAIWSRoutingAffinity(req.Headers)
 	effectiveMaxConns := p.effectiveMaxConnsByAccount(req.Account)
 	if effectiveMaxConns <= 0 {
@@ -1564,7 +1574,8 @@ func (p *openAIWSConnPool) recordConnPickDuration(duration time.Duration) {
 }
 
 func (p *openAIWSConnPool) recordLastSuccessfulAcquire(accountID int64, generation uint64, req openAIWSAcquireRequest) {
-	if p == nil || accountID <= 0 {
+	// Never prewarm from a request-scoped upload credential.
+	if p == nil || accountID <= 0 || req.IsolationKey != "" {
 		return
 	}
 	ap, ok := p.getAccountPool(accountID)
@@ -2189,7 +2200,7 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 	accountID := req.Account.ID
 	evict := func() { p.evictConn(accountID, id) }
 	pooledConn.onPeerClosed.Store(&evict)
-	pooledConn.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	pooledConn.handshakeCompatibility = req.compatibility()
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
 	return pooledConn, nil
 }
@@ -2421,7 +2432,7 @@ func cloneOpenAIWSAcquireRequestPtr(req *openAIWSAcquireRequest) *openAIWSAcquir
 func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 	return stringsTrim(a.WSURL) == stringsTrim(b.WSURL) &&
 		stringsTrim(a.ProxyURL) == stringsTrim(b.ProxyURL) &&
-		normalizeOpenAIWSHandshakeCompatibility(a.Account, a.Headers) == normalizeOpenAIWSHandshakeCompatibility(b.Account, b.Headers)
+		a.compatibility() == b.compatibility()
 }
 
 func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
