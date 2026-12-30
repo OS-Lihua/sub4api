@@ -603,6 +603,9 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 
 	idleTimeout := resolveOpenAIVideoStreamIdleTimeout(s.cfg)
 	drainTimeout := resolveOpenAIVideoDrainTimeout(s.cfg)
+	ws := s.newVideoWSInspection(account)
+	defer ws.release()
+	lastTurnWS := false
 	remote := openaivideo.Remote{
 		Token:                  token,
 		AccountID:              accountID,
@@ -652,7 +655,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 			ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, lastServiceTier),
 			ReasoningEffort:               lastReasoningEffort,
 			Stream:                        false,
-			OpenAIWSMode:                  false,
+			OpenAIWSMode:                  lastTurnWS,
 			Duration:                      time.Since(startTime),
 			ClientDisconnect:              clientDisconnect,
 		}
@@ -674,6 +677,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		}()
 	}
 	recordTurnUsage := func(tu OpenAIUsage, requestedTier *string, observedTier string) {
+		lastTurnWS = ws != nil
 		tu.RequestedServiceTier = optionalStringValue(requestedTier)
 		tu.ObservedServiceTier = observedTier
 		tu.HasTurnServiceTier = true
@@ -705,7 +709,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 			return nil, prepErr
 		}
 		if workingLease != nil {
-			// Retain the exact preparedBody charge while the outbound HTTP request runs.
+			// Retain the full replay payload regardless of inference transport.
 			if err := workingLease.SetTransformBytes(int64(len(preparedBody))); err != nil {
 				return nil, err
 			}
@@ -719,8 +723,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		if buildErr != nil {
 			return nil, buildErr
 		}
-		// Internal video_read turns are stateless non-Lite Codex requests; never
-		// forward inbound Lite or turn-state headers across synthesized rounds.
+		// Internal turns never inherit client Lite or turn-state headers.
 		upstreamReq.Header.Del(responsesLiteHeaderKey)
 		upstreamReq.Header.Del("X-Codex-Turn-State")
 
@@ -765,7 +768,20 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		}
 
 		upstreamStart := time.Now()
-		resp, doErr := s.doOpenAIVideoDirectHTTP(upstreamReq, proxyURL, account, true)
+		var resp *http.Response
+		var doErr error
+		if ws != nil {
+			resp, doErr = ws.tryTurn(turnReqCtx, c, preparedBody, token, proxyURL, promptCacheKey, isCodexCLI)
+			if resp == nil && doErr == nil {
+				// The WS session has no state for HTTP turns. Keep the rest of
+				// this inspection on HTTP, with the original complete history.
+				ws = nil
+				doErr = ctx.Err()
+			}
+		}
+		if ws == nil && doErr == nil {
+			resp, doErr = s.doOpenAIVideoDirectHTTP(upstreamReq, proxyURL, account, true)
+		}
 		if turnHeaderTimer != nil {
 			turnHeaderTimer.Stop()
 		}
@@ -879,6 +895,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 			return nil, parseErr
 		}
 		if billableTurnUsage || openAIVideoTurnPayloadIsUsable(turnJSON) {
+			lastTurnWS = ws != nil
 			lastServiceTier = serviceTier
 			lastReasoningEffort = reasoningEffort
 		}
@@ -892,6 +909,10 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		lastRequestID = resp.Header.Get("x-request-id")
 		if turnRespID := strings.TrimSpace(extractOpenAIResponseIDFromJSONBytes(turnJSON)); turnRespID != "" {
 			lastResponseID = turnRespID
+		}
+		if ws != nil {
+			ws.completed(turnJSON)
+			lastRequestID = ws.previousID
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err

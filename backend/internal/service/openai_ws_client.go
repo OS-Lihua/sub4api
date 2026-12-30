@@ -139,6 +139,16 @@ func (d *coderOpenAIWSClientDialer) Dial(
 		}
 		opts.HTTPClient = proxyClient
 	}
+	if HTTPUpstreamRedirectsDisabled(ctx) {
+		// The client (including proxy clients) may be shared by other dials.
+		base := opts.HTTPClient
+		if base == nil {
+			base = http.DefaultClient
+		}
+		client := *base
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		opts.HTTPClient = &client
+	}
 
 	conn, resp, err := coderws.Dial(ctx, targetURL, opts)
 	if err != nil {

@@ -717,10 +717,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 该判断已排除 Codex 被动 image_gen namespace，避免 CC-only 账号被误过滤（#4476）。
 	needsResponses := nativeV2 || legacyCompact
 	requiredCapability := openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
-	requiredTransport := service.OpenAIUpstreamTransportAny
 	if videoRead {
 		requiredCapability = service.OpenAIEndpointCapabilityCodexVideoRead
-		requiredTransport = service.OpenAIUpstreamTransportHTTPSSE
 	}
 	videoSkippedIncompatible := false
 
@@ -740,7 +738,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			sessionHash,
 			forwardModel,
 			failedAccountIDs,
-			requiredTransport,
+			service.OpenAIUpstreamTransportAny,
 			requiredCapability,
 			requireCompact,
 			false,

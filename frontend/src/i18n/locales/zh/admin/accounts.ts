@@ -965,7 +965,7 @@ export default {
         codexImageToolBadgeBlock: '客户端图片工具已移除',
         codexVideoReadBridge: 'Codex 视频读取桥接（video_read）',
         codexVideoReadBridgeDesc:
-          '控制直连 OpenAI OAuth 账号的内存 MP4 暂存（/v1/files）与非流式 /v1/responses 服务端 video_read 桥接。账号级设置优先于渠道和全局配置。',
+          '支持直连 OpenAI OAuth 账号暂存 MP4（/v1/files），并通过非流式 /v1/responses 读取视频。启用 WS 上下文池后，模型推理复用 WS 连接，上传和抽帧仍走 HTTP。账号设置优先于渠道和全局配置。',
         codexVideoReadBridgeApiKeyDesc:
           '控制 OpenAI API Key 账号的 /v1/files 上游转存与非流式 /v1/responses video_read 中继（仅适用于上游本身为 OAuth 或支持 video_read 的网关）。默认关闭且不会随渠道/全局隐式开启。',
         codexVideoReadBridgeInherit: '跟随渠道 / 全局',
