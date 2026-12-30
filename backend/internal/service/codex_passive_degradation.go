@@ -1,0 +1,602 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
+	"github.com/tidwall/gjson"
+)
+
+const (
+	// CodexPassiveDegradationExtraKey 是 accounts.extra 中保存被动双信号降智观测状态的 key。
+	CodexPassiveDegradationExtraKey = "codex_passive_degradation"
+
+	// CodexPassiveDegradationReasonSource 是被动降智检测写入 temp_unschedulable_reason 的来源标记。
+	CodexPassiveDegradationReasonSource = "passive_degradation_check"
+
+	codexPassiveTopPEpsilon              = 0.001
+	codexPassiveHealthyPersistMinInterval = 30 * time.Second
+)
+
+// CodexPassiveModelClass 表示被动降智检测对不同 Codex 模型族的敏感度分类。
+type CodexPassiveModelClass string
+
+const (
+	// CodexPassiveModelAstra 对应 gpt-6.3-astra / gpt-6.2-astra / gpt-6-astra 等前沿模型：
+	// 同时支持信号 1（HTTP 安全缓冲头）与信号 2（响应 top_p）。
+	CodexPassiveModelAstra CodexPassiveModelClass = "astra"
+	// CodexPassiveModelSol 对应 gpt-6.1-sol / gpt-6.2-sol / gpt-6-sol 等模型：
+	// 以信号 1（HTTP 安全缓冲头）为主；绝不将原生 top_p=0.98 单独判为降智，
+	// 但若 top_p=1.0 则保守否决 safety_buffering_absent（因为 luna 回退只返回 0.98）。
+	CodexPassiveModelSol CodexPassiveModelClass = "sol"
+	// CodexPassiveModelNotApplicable 对应直连 luna、生图、mini/nano/spark 等，永不被动判定。
+	CodexPassiveModelNotApplicable CodexPassiveModelClass = "not_applicable"
+)
+
+// CodexPassiveTransport 表示该轮请求到达上游的传输层类型。
+type CodexPassiveTransport string
+
+const (
+	CodexPassiveTransportHTTP CodexPassiveTransport = "http"
+	CodexPassiveTransportWS   CodexPassiveTransport = "ws"
+)
+
+// CodexPassiveHeaderSignals 是从上游原始 HTTP 响应头提取的降智相关信号。
+type CodexPassiveHeaderSignals struct {
+	Transport                  CodexPassiveTransport
+	HasUpstreamHTTPHeaders     bool
+	SafetyBufferingEnabled     *bool
+	SafetyBufferingFasterModel string
+}
+
+// CodexPassiveDegradationObservation 是单次 Codex 2xx 轮次的被动降智观测结果。
+type CodexPassiveDegradationObservation struct {
+	Degraded                   bool     `json:"degraded"`
+	Model                      string   `json:"model"`
+	ResponseModel              string   `json:"response_model,omitempty"`
+	ModelClass                 string   `json:"model_class"`
+	Transport                  string   `json:"transport"`
+	SafetyBufferingEnabled     *bool    `json:"safety_buffering_enabled"`
+	SafetyBufferingFasterModel string   `json:"safety_buffering_faster_model,omitempty"`
+	ObservedTopP               *float64 `json:"observed_top_p,omitempty"`
+	RequestSpecifiedTopP       bool     `json:"request_specified_top_p"`
+	Reason                     string   `json:"reason"`
+	Detail                     string   `json:"detail"`
+}
+
+// CodexPassiveDegradationState 保存在 accounts.extra["codex_passive_degradation"] 中。
+type CodexPassiveDegradationState struct {
+	Status                     string     `json:"status"` // "normal" | "degraded"
+	ConsecutiveDegraded        int        `json:"consecutive_degraded"`
+	Threshold                  int        `json:"threshold"`
+	ObservedAt                 time.Time  `json:"observed_at"`
+	BlockedUntil               *time.Time `json:"blocked_until,omitempty"`
+	Model                      string     `json:"model,omitempty"`
+	ResponseModel              string     `json:"response_model,omitempty"`
+	ModelClass                 string     `json:"model_class,omitempty"`
+	Transport                  string     `json:"transport,omitempty"`
+	Reason                     string     `json:"reason,omitempty"`
+	Detail                     string     `json:"detail,omitempty"`
+	SafetyBufferingEnabled     *bool      `json:"safety_buffering_enabled"`
+	SafetyBufferingFasterModel string     `json:"safety_buffering_faster_model,omitempty"`
+	ObservedTopP               *float64   `json:"observed_top_p,omitempty"`
+}
+
+type codexPassiveDegradationReasonPayload struct {
+	Source               string   `json:"source"`
+	Status               string   `json:"status"`
+	Model                string   `json:"model"`
+	Reason               string   `json:"reason"`
+	Detail               string   `json:"detail"`
+	Transport            string   `json:"transport"`
+	ConsecutiveDegraded  int      `json:"consecutive_degraded"`
+	Threshold            int      `json:"threshold"`
+	ObservedTopP         *float64 `json:"observed_top_p,omitempty"`
+	SafetyBuffering      *bool    `json:"safety_buffering_enabled"`
+	UntilUnix            int64    `json:"until_unix"`
+	ErrorMessage         string   `json:"error_message"`
+}
+
+func hasCodexModelToken(norm, token string) bool {
+	for _, seg := range strings.FieldsFunc(norm, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == '/'
+	}) {
+		if seg == token {
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifyCodexPassiveModel 将上游模型 ID 分类为被动降智检测敏感度类别。
+func ClassifyCodexPassiveModel(model string) CodexPassiveModelClass {
+	trimmed := strings.ToLower(strings.TrimSpace(model))
+	if trimmed == "" {
+		return CodexPassiveModelNotApplicable
+	}
+	noProvider := strings.TrimPrefix(trimmed, "openai/")
+	base := noProvider
+	if idx := strings.IndexByte(noProvider, ':'); idx >= 0 {
+		base = noProvider[:idx]
+	}
+	base = strings.TrimSuffix(base, "-fast")
+
+	for _, excluded := range []string{
+		"luna", "image", "dall", "mini", "nano", "spark",
+		"audio", "realtime", "transcribe", "tts", "whisper", "embedding",
+	} {
+		if hasCodexModelToken(base, excluded) {
+			return CodexPassiveModelNotApplicable
+		}
+	}
+	if hasCodexModelToken(base, "astra") {
+		return CodexPassiveModelAstra
+	}
+	if hasCodexModelToken(base, "sol") {
+		return CodexPassiveModelSol
+	}
+	return CodexPassiveModelNotApplicable
+}
+
+func parseCodexHeaderBool(raw string) *bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes":
+		v := true
+		return &v
+	case "false", "0", "no":
+		v := false
+		return &v
+	default:
+		return nil
+	}
+}
+
+// ExtractCodexPassiveHeaderSignals 从上游响应头提取安全缓冲头与上游 HTTP 头特征。
+func ExtractCodexPassiveHeaderSignals(headers http.Header, transport CodexPassiveTransport) CodexPassiveHeaderSignals {
+	sig := CodexPassiveHeaderSignals{Transport: transport}
+	if headers == nil {
+		return sig
+	}
+	if raw := strings.TrimSpace(headers.Get("x-codex-safety-buffering-enabled")); raw != "" {
+		sig.SafetyBufferingEnabled = parseCodexHeaderBool(raw)
+	}
+	sig.SafetyBufferingFasterModel = strings.TrimSpace(headers.Get("x-codex-safety-buffering-faster-model"))
+
+	if transport == CodexPassiveTransportHTTP {
+		if sig.SafetyBufferingEnabled != nil || sig.SafetyBufferingFasterModel != "" {
+			sig.HasUpstreamHTTPHeaders = true
+		} else {
+			for k := range headers {
+				lower := strings.ToLower(k)
+				switch lower {
+				case "x-request-id", "request-id", "cf-ray",
+					"openai-processing-ms", "openai-organization",
+					"x-oai-request-id", "x-envoy-upstream-service-time",
+					"x-codex-plan-type", "x-codex-turn-state":
+					sig.HasUpstreamHTTPHeaders = true
+				default:
+					if strings.HasPrefix(lower, "x-codex-primary-") ||
+						strings.HasPrefix(lower, "x-codex-secondary-") ||
+						strings.HasPrefix(lower, "x-codex-credits-") {
+						sig.HasUpstreamHTTPHeaders = true
+					}
+				}
+				if sig.HasUpstreamHTTPHeaders {
+					break
+				}
+			}
+		}
+	}
+	return sig
+}
+
+// RequestBodySpecifiedTopP 检查客户端请求体是否显式指定了非 null 的 top_p。
+func RequestBodySpecifiedTopP(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	v := gjson.GetBytes(body, "top_p")
+	return v.Exists() && v.Type != gjson.Null
+}
+
+// RequestMapSpecifiedTopP 检查 map 形态的请求体是否显式指定了非 nil 的 top_p。
+func RequestMapSpecifiedTopP(reqBody map[string]any) bool {
+	if reqBody == nil {
+		return false
+	}
+	v, ok := reqBody["top_p"]
+	return ok && v != nil
+}
+
+// EvaluateCodexPassiveDegradation 结合上游响应头与观测到的 top_p 执行双信号零误报判定。
+// 返回 nil 表示本轮不适用或证据不充分（保守跳过）。
+func EvaluateCodexPassiveDegradation(
+	upstreamModel string,
+	responseModel string,
+	headers http.Header,
+	transport CodexPassiveTransport,
+	observedTopP *float64,
+	requestSpecifiedTopP bool,
+) *CodexPassiveDegradationObservation {
+	modelClass := ClassifyCodexPassiveModel(upstreamModel)
+	if modelClass == CodexPassiveModelNotApplicable {
+		return nil
+	}
+
+	sig := ExtractCodexPassiveHeaderSignals(headers, transport)
+
+	topPIsDegraded := observedTopP != nil && !requestSpecifiedTopP && math.Abs(*observedTopP-0.98) < codexPassiveTopPEpsilon
+	topPIsNormal := observedTopP != nil && !requestSpecifiedTopP && math.Abs(*observedTopP-1.0) < codexPassiveTopPEpsilon
+
+	var decided bool
+	var degraded bool
+	var reason string
+	var detail string
+
+	switch modelClass {
+	case CodexPassiveModelSol:
+		if sig.Transport == CodexPassiveTransportHTTP {
+			switch {
+			case sig.SafetyBufferingEnabled != nil && *sig.SafetyBufferingEnabled:
+				decided, degraded, reason = true, false, "safety_buffering_enabled"
+				detail = "HTTP 响应包含 x-codex-safety-buffering-enabled: true"
+				if sig.SafetyBufferingFasterModel != "" {
+					detail += fmt.Sprintf(" (faster-model=%s)", sig.SafetyBufferingFasterModel)
+				}
+			case sig.SafetyBufferingEnabled != nil && !*sig.SafetyBufferingEnabled:
+				decided, degraded, reason = true, true, "safety_buffering_false"
+				detail = "HTTP 响应返回 x-codex-safety-buffering-enabled: false"
+			case sig.HasUpstreamHTTPHeaders:
+				if !topPIsNormal {
+					decided, degraded, reason = true, true, "safety_buffering_absent"
+					detail = "HTTP 响应缺少 x-codex-safety-buffering-enabled 头 (sol 疑似降级)"
+				}
+			}
+		}
+
+	case CodexPassiveModelAstra:
+		switch sig.Transport {
+		case CodexPassiveTransportWS:
+			switch {
+			case topPIsDegraded:
+				decided, degraded, reason = true, true, "top_p_098"
+				detail = fmt.Sprintf("WS 响应返回 top_p=%.2f (未显式传 top_p，符合 luna 降级指纹)", *observedTopP)
+			case topPIsNormal:
+				decided, degraded, reason = true, false, "top_p_1_0"
+				detail = fmt.Sprintf("WS 响应返回 top_p=%.2f (正常 astra 指纹)", *observedTopP)
+			}
+		case CodexPassiveTransportHTTP:
+			switch {
+			case sig.SafetyBufferingEnabled != nil && *sig.SafetyBufferingEnabled:
+				decided, degraded, reason = true, false, "safety_buffering_enabled"
+				detail = "HTTP 响应包含 x-codex-safety-buffering-enabled: true"
+				if sig.SafetyBufferingFasterModel != "" {
+					detail += fmt.Sprintf(" (faster-model=%s)", sig.SafetyBufferingFasterModel)
+				}
+				if observedTopP != nil {
+					detail += fmt.Sprintf(", top_p=%.2f", *observedTopP)
+				}
+			case sig.SafetyBufferingEnabled != nil && !*sig.SafetyBufferingEnabled:
+				decided, degraded, reason = true, true, "safety_buffering_false"
+				detail = "HTTP 响应返回 x-codex-safety-buffering-enabled: false"
+				if observedTopP != nil {
+					detail += fmt.Sprintf(", top_p=%.2f", *observedTopP)
+				}
+			default:
+				switch {
+				case topPIsDegraded:
+					decided, degraded = true, true
+					if sig.HasUpstreamHTTPHeaders {
+						reason = "safety_buffering_absent_and_top_p_098"
+						detail = fmt.Sprintf("HTTP 响应缺少 x-codex-safety-buffering-enabled 且 top_p=%.2f (命中 luna 降级双信号)", *observedTopP)
+					} else {
+						reason = "top_p_098"
+						detail = fmt.Sprintf("上游响应返回 top_p=%.2f (未显式传 top_p，符合 luna 降级指纹)", *observedTopP)
+					}
+				case sig.HasUpstreamHTTPHeaders:
+					if !topPIsNormal {
+						decided, degraded, reason = true, true, "safety_buffering_absent"
+						detail = "HTTP 响应缺少 x-codex-safety-buffering-enabled 头"
+					}
+				case topPIsNormal:
+					decided, degraded, reason = true, false, "top_p_1_0"
+					detail = fmt.Sprintf("上游响应返回 top_p=%.2f (正常 astra 指纹)", *observedTopP)
+				}
+			}
+		}
+	}
+
+	if !decided {
+		return nil
+	}
+	var topPCopy *float64
+	if observedTopP != nil {
+		v := *observedTopP
+		topPCopy = &v
+	}
+	return &CodexPassiveDegradationObservation{
+		Degraded:                   degraded,
+		Model:                      strings.TrimSpace(upstreamModel),
+		ResponseModel:              strings.TrimSpace(responseModel),
+		ModelClass:                 string(modelClass),
+		Transport:                  string(sig.Transport),
+		SafetyBufferingEnabled:     sig.SafetyBufferingEnabled,
+		SafetyBufferingFasterModel: sig.SafetyBufferingFasterModel,
+		ObservedTopP:               topPCopy,
+		RequestSpecifiedTopP:       requestSpecifiedTopP,
+		Reason:                     reason,
+		Detail:                     detail,
+	}
+}
+
+func decodeCodexPassiveDegradationState(extra map[string]any) *CodexPassiveDegradationState {
+	if extra == nil {
+		return nil
+	}
+	raw, ok := extra[CodexPassiveDegradationExtraKey]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch typed := raw.(type) {
+	case *CodexPassiveDegradationState:
+		if typed == nil {
+			return nil
+		}
+		cp := *typed
+		return &cp
+	case CodexPassiveDegradationState:
+		cp := typed
+		return &cp
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var state CodexPassiveDegradationState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil
+	}
+	return &state
+}
+
+func buildCodexPassiveDegradationReason(obs *CodexPassiveDegradationObservation, consecutive, threshold int, until time.Time) string {
+	message := fmt.Sprintf("passive degradation (%s, %d/%d): %s", obs.Model, consecutive, threshold, obs.Reason)
+	payload := codexPassiveDegradationReasonPayload{
+		Source:              CodexPassiveDegradationReasonSource,
+		Status:              codexAutoDegradationStatusDegraded,
+		Model:               obs.Model,
+		Reason:              obs.Reason,
+		Detail:              obs.Detail,
+		Transport:           obs.Transport,
+		ConsecutiveDegraded: consecutive,
+		Threshold:           threshold,
+		ObservedTopP:        obs.ObservedTopP,
+		SafetyBuffering:     obs.SafetyBufferingEnabled,
+		UntilUnix:           until.UTC().Unix(),
+		ErrorMessage:        message,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return BuildTempUnschedReasonPayload(CodexPassiveDegradationReasonSource, message)
+	}
+	return string(raw)
+}
+
+// IsCodexPassiveDegradationReason 判断 temp_unschedulable_reason 是否由被动降智检测写入。
+func IsCodexPassiveDegradationReason(rawReason string) bool {
+	payload, ok := parseTempUnschedReasonPayload(rawReason)
+	return ok && payload.Source == CodexPassiveDegradationReasonSource
+}
+
+type codexPassiveAccountEntry struct {
+	state           CodexPassiveDegradationState
+	lastPersistedAt time.Time
+}
+
+type codexPassiveDegradationTracker struct {
+	mu      sync.Mutex
+	entries map[int64]*codexPassiveAccountEntry
+	now     func() time.Time
+}
+
+func newCodexPassiveDegradationTracker() *codexPassiveDegradationTracker {
+	return &codexPassiveDegradationTracker{
+		entries: make(map[int64]*codexPassiveAccountEntry),
+		now:     time.Now,
+	}
+}
+
+type codexPassiveTransition struct {
+	state          CodexPassiveDegradationState
+	shouldPersist  bool
+	shouldBlock    bool
+	blockUntil     time.Time
+	blockReason    string
+	shouldUnblock  bool
+}
+
+func (t *codexPassiveDegradationTracker) record(
+	account *Account,
+	obs *CodexPassiveDegradationObservation,
+	settings CodexAutoDegradationCheckSettings,
+) codexPassiveTransition {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := time.Now().UTC()
+	if t.now != nil {
+		now = t.now().UTC()
+	}
+
+	threshold := settings.PassiveThreshold
+	if threshold < codexAutoDegradationCheckMinPassiveThreshold {
+		threshold = codexAutoDegradationCheckDefaultPassiveThreshold
+	}
+	blockMinutes := settings.BlockMinutes
+	if blockMinutes < 1 {
+		blockMinutes = codexAutoDegradationCheckDefaultBlockMinutes
+	}
+
+	entry, exists := t.entries[account.ID]
+	if !exists {
+		entry = &codexPassiveAccountEntry{}
+		if prev := decodeCodexPassiveDegradationState(account.Extra); prev != nil {
+			entry.state = *prev
+		}
+		t.entries[account.ID] = entry
+	}
+
+	prevStatus := entry.state.Status
+	prevConsecutive := entry.state.ConsecutiveDegraded
+	prevBlockedUntil := entry.state.BlockedUntil
+
+	var tr codexPassiveTransition
+	entry.state.Threshold = threshold
+	entry.state.ObservedAt = now
+	entry.state.Model = obs.Model
+	entry.state.ResponseModel = obs.ResponseModel
+	entry.state.ModelClass = obs.ModelClass
+	entry.state.Transport = obs.Transport
+	entry.state.Reason = obs.Reason
+	entry.state.Detail = obs.Detail
+	entry.state.SafetyBufferingEnabled = obs.SafetyBufferingEnabled
+	entry.state.SafetyBufferingFasterModel = obs.SafetyBufferingFasterModel
+	entry.state.ObservedTopP = obs.ObservedTopP
+
+	if obs.Degraded {
+		entry.state.Status = codexAutoDegradationStatusDegraded
+		entry.state.ConsecutiveDegraded++
+		tr.shouldPersist = true
+		if settings.PassiveBlockEnabled && entry.state.ConsecutiveDegraded >= threshold {
+			if entry.state.BlockedUntil == nil || !now.Before(*entry.state.BlockedUntil) {
+				until := now.Add(time.Duration(blockMinutes) * time.Minute)
+				entry.state.BlockedUntil = &until
+				tr.shouldBlock = true
+				tr.blockUntil = until
+				tr.blockReason = buildCodexPassiveDegradationReason(obs, entry.state.ConsecutiveDegraded, threshold, until)
+			}
+		}
+	} else {
+		entry.state.Status = codexAutoDegradationStatusNormal
+		entry.state.ConsecutiveDegraded = 0
+		entry.state.BlockedUntil = nil
+		stateChanged := prevStatus != codexAutoDegradationStatusNormal || prevConsecutive > 0 || prevBlockedUntil != nil
+		if stateChanged || entry.lastPersistedAt.IsZero() || now.Sub(entry.lastPersistedAt) >= codexPassiveHealthyPersistMinInterval {
+			tr.shouldPersist = true
+		}
+		if account.TempUnschedulableUntil != nil && IsCodexPassiveDegradationReason(account.TempUnschedulableReason) {
+			tr.shouldUnblock = true
+		}
+	}
+
+	if tr.shouldPersist {
+		entry.lastPersistedAt = now
+	}
+	tr.state = entry.state
+	return tr
+}
+
+func (s *OpenAIGatewayService) getCodexPassiveDegradationTracker() *codexPassiveDegradationTracker {
+	s.codexPassiveDegradationOnce.Do(func() {
+		if s.codexPassiveDegradation == nil {
+			s.codexPassiveDegradation = newCodexPassiveDegradationTracker()
+		}
+	})
+	return s.codexPassiveDegradation
+}
+
+// observeCodexPassiveDegradation 在 Codex 2xx 轮次完成后执行零额外请求的被动双信号降智检测。
+// 仅对非影子 OpenAI OAuth / Setup-Token 账号生效；落库与封锁均为异步非阻塞执行。
+func (s *OpenAIGatewayService) observeCodexPassiveDegradation(
+	ctx context.Context,
+	account *Account,
+	upstreamModel string,
+	observer *upstreamResponseModelObserver,
+	headers http.Header,
+	transport CodexPassiveTransport,
+	requestSpecifiedTopP bool,
+) {
+	if s == nil || account == nil || account.ID <= 0 || !account.IsOpenAIOAuthLike() || account.IsShadow() {
+		return
+	}
+	if isCodexTicketDiagnostic(ctx) {
+		return
+	}
+	if ClassifyCodexPassiveModel(upstreamModel) == CodexPassiveModelNotApplicable {
+		return
+	}
+
+	settings := *DefaultCodexAutoDegradationCheckSettings()
+	if s.settingService != nil {
+		settings = s.settingService.GetCodexAutoDegradationCheckSettingsCached(ctx)
+	}
+	if !settings.PassiveEnabled {
+		return
+	}
+
+	var topPPtr *float64
+	responseModel := ""
+	if observer != nil {
+		responseModel = observer.Model()
+		if tp, ok := observer.TopP(); ok {
+			topPPtr = &tp
+		}
+	}
+
+	obs := EvaluateCodexPassiveDegradation(
+		upstreamModel,
+		responseModel,
+		headers,
+		transport,
+		topPPtr,
+		requestSpecifiedTopP,
+	)
+	if obs == nil {
+		return
+	}
+
+	tr := s.getCodexPassiveDegradationTracker().record(account, obs, settings)
+	if obs.Degraded {
+		logger.LegacyPrintf(
+			"service.codex_passive_degradation",
+			"degraded_signal: account_id=%d model=%s transport=%s reason=%s streak=%d/%d block=%v",
+			account.ID, obs.Model, obs.Transport, obs.Reason, tr.state.ConsecutiveDegraded, tr.state.Threshold, tr.shouldBlock,
+		)
+	}
+	if !tr.shouldPersist && !tr.shouldBlock && !tr.shouldUnblock {
+		return
+	}
+	if s.accountRepo == nil {
+		return
+	}
+
+	accountID := account.ID
+	stateCopy := tr.state
+	go func() {
+		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if tr.shouldBlock {
+			if err := s.accountRepo.SetTempUnschedulable(updateCtx, accountID, tr.blockUntil, tr.blockReason); err != nil {
+				logger.LegacyPrintf("service.codex_passive_degradation", "set_temp_unschedulable_failed: account_id=%d err=%v", accountID, err)
+			}
+		} else if tr.shouldUnblock && s.rateLimitService != nil {
+			if err := s.rateLimitService.ClearTempUnschedulable(updateCtx, accountID); err != nil {
+				logger.LegacyPrintf("service.codex_passive_degradation", "clear_temp_unschedulable_failed: account_id=%d err=%v", accountID, err)
+			}
+		}
+		if tr.shouldPersist {
+			if err := s.accountRepo.UpdateExtra(updateCtx, accountID, map[string]any{
+				CodexPassiveDegradationExtraKey: stateCopy,
+			}); err != nil {
+				logger.LegacyPrintf("service.codex_passive_degradation", "update_extra_failed: account_id=%d err=%v", accountID, err)
+			}
+		}
+	}()
+}

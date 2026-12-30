@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bytes"
+	"math"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -36,6 +38,12 @@ type upstreamResponseModelObserver struct {
 	firstTier         string
 	firstTierConflict bool
 	terminalTier      string
+
+	// observedTopP records the first valid top_p seen on a response-level
+	// OpenAI payload (response.created / response.completed / non-stream JSON)
+	// for passive Codex degradation detection.
+	topPObserved bool
+	observedTopP float64
 }
 
 func (o *upstreamResponseModelObserver) Observe(model string, terminal bool) {
@@ -69,6 +77,12 @@ func normalizeObservedUpstreamResponseModel(model string) string {
 }
 
 func (o *upstreamResponseModelObserver) ObserveOpenAI(payload []byte, eventType string) {
+	if o != nil && !o.topPObserved && isOpenAITopPObservableEvent(eventType) && bytes.Contains(payload, openAITopPNeedle) {
+		if topP, ok := firstValidGJSONFloat(payload, "response.top_p", "top_p"); ok {
+			o.topPObserved = true
+			o.observedTopP = topP
+		}
+	}
 	model := firstValidTrimmedGJSONString(payload, "response.model", "model")
 	terminal := isUpstreamResponseModelTerminalEvent(eventType)
 	o.Observe(model, terminal)
@@ -183,6 +197,45 @@ func (o *upstreamResponseModelObserver) Model() string {
 
 func (o *upstreamResponseModelObserver) Conflict() bool {
 	return o != nil && o.conflict
+}
+
+func (o *upstreamResponseModelObserver) TopP() (float64, bool) {
+	if o == nil || !o.topPObserved {
+		return 0, false
+	}
+	return o.observedTopP, true
+}
+
+var openAITopPNeedle = []byte("top_p")
+
+func isOpenAITopPObservableEvent(eventType string) bool {
+	switch strings.TrimSpace(eventType) {
+	case "", "response.created", "response.completed", "response.in_progress", "response.done", "response":
+		return true
+	default:
+		return false
+	}
+}
+
+func firstValidGJSONFloat(payload []byte, paths ...string) (float64, bool) {
+	if len(payload) == 0 {
+		return 0, false
+	}
+	for _, path := range paths {
+		value := gjson.GetBytes(payload, path)
+		if !value.Exists() || value.Type != gjson.Number {
+			continue
+		}
+		f := value.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			continue
+		}
+		if !gjson.ValidBytes(payload) {
+			return 0, false
+		}
+		return f, true
+	}
+	return 0, false
 }
 
 func beginUpstreamResponseModelObservation(c *gin.Context) *upstreamResponseModelObserver {

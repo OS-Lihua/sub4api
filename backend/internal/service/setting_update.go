@@ -506,7 +506,11 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 		if err := ValidateCodexAutoDegradationCheckSettings(settings.CodexAutoDegradationCheck); err != nil {
 			return nil, err
 		}
-		blob, err := json.Marshal(settings.CodexAutoDegradationCheck)
+		toSave := cloneCodexAutoDegradationCheckSettings(*settings.CodexAutoDegradationCheck)
+		if toSave.PassiveThreshold == 0 {
+			toSave.PassiveThreshold = codexAutoDegradationCheckDefaultPassiveThreshold
+		}
+		blob, err := json.Marshal(&toSave)
 		if err != nil {
 			return nil, fmt.Errorf("marshal codex auto degradation check settings: %w", err)
 		}
@@ -777,6 +781,7 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 	s.InvalidateOpenAICodexTicketEnabledCache()
 	s.InvalidateOpenAICodexTicketAllowCache()
 	s.InvalidateOpenAICodexTicketHarvestProxyCache()
+	s.InvalidateCodexAutoDegradationCheckCache()
 	openAIAdvancedSchedulerSettingSF.Forget(openAIAdvancedSchedulerSettingKey)
 	openAIAdvancedSchedulerSettingCache.Store(&cachedOpenAIAdvancedSchedulerSetting{
 		lowUpstreamRatePriorityEnabled: settings.OpenAILowUpstreamRatePriorityEnabled,

@@ -4616,6 +4616,61 @@
                       </span>
                     </div>
                   </div>
+                  <!-- 实时被动降智检测（HTTP 响应头 + top_p 双信号） -->
+                  <div class="mt-5 border-t border-gray-100 pt-4 dark:border-dark-700">
+                    <div class="flex items-center justify-between gap-4">
+                      <div class="min-w-0">
+                        <h4 class="text-sm font-semibold text-gray-900 dark:text-white">
+                          {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationEnabled") }}
+                        </h4>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                          {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationEnabledDesc") }}
+                        </p>
+                      </div>
+                      <Toggle
+                        id="codex-passive-degradation-enabled"
+                        v-model="form.codex_auto_degradation_check.passive_enabled"
+                      />
+                    </div>
+                    <div class="mt-4 grid gap-4 sm:grid-cols-2">
+                      <div>
+                        <label
+                          class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
+                          for="codex-passive-degradation-threshold"
+                        >
+                          {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationThreshold") }}
+                        </label>
+                        <input
+                          id="codex-passive-degradation-threshold"
+                          v-model.number="form.codex_auto_degradation_check.passive_threshold"
+                          type="number"
+                          min="1"
+                          max="20"
+                          step="1"
+                          class="input w-32"
+                          :disabled="saving || !form.codex_auto_degradation_check.passive_enabled"
+                        />
+                      </div>
+                      <div class="flex items-center justify-between gap-4">
+                        <div class="min-w-0">
+                          <label
+                            class="block text-sm font-medium text-gray-700 dark:text-gray-300"
+                            for="codex-passive-degradation-block-enabled"
+                          >
+                            {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationBlockEnabled") }}
+                          </label>
+                          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                            {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationBlockEnabledDesc") }}
+                          </p>
+                        </div>
+                        <Toggle
+                          id="codex-passive-degradation-block-enabled"
+                          v-model="form.codex_auto_degradation_check.passive_block_enabled"
+                          :disabled="saving || !form.codex_auto_degradation_check.passive_enabled"
+                        />
+                      </div>
+                    </div>
+                  </div>
                 </div>
                 <div>
                   <h3 class="text-base font-semibold text-gray-900 dark:text-white">
@@ -10160,6 +10215,9 @@ const form = reactive<SettingsForm>({
     interval_minutes: 10,
     block_minutes: 30,
     models: ["gpt-6.1-sol"],
+    passive_enabled: true,
+    passive_threshold: 3,
+    passive_block_enabled: true,
   },
   // codex_cli_only 加固
   min_codex_version: "",
@@ -11121,11 +11179,15 @@ function normalizeCodexAutoDegradationCheck(value: unknown): CodexAutoDegradatio
     interval_minutes: 10,
     block_minutes: 30,
     models: ["gpt-6.1-sol"],
+    passive_enabled: true,
+    passive_threshold: 3,
+    passive_block_enabled: true,
   };
   if (!value || typeof value !== "object") return fallback;
   const source = value as Partial<CodexAutoDegradationCheckSettings>;
   const interval = Math.floor(Number(source.interval_minutes));
   const block = Math.floor(Number(source.block_minutes));
+  const passiveThreshold = Math.floor(Number(source.passive_threshold));
   return {
     enabled: Boolean(source.enabled),
     interval_minutes: Number.isFinite(interval) && interval >= 1 ? interval : fallback.interval_minutes,
@@ -11134,6 +11196,15 @@ function normalizeCodexAutoDegradationCheck(value: unknown): CodexAutoDegradatio
       Array.isArray(source.models) && source.models.length > 0
         ? source.models.map((model) => String(model)).filter(Boolean)
         : fallback.models,
+    passive_enabled: typeof source.passive_enabled === "boolean" ? source.passive_enabled : fallback.passive_enabled,
+    passive_threshold:
+      Number.isFinite(passiveThreshold) && passiveThreshold >= 1 && passiveThreshold <= 20
+        ? passiveThreshold
+        : fallback.passive_threshold,
+    passive_block_enabled:
+      typeof source.passive_block_enabled === "boolean"
+        ? source.passive_block_enabled
+        : fallback.passive_block_enabled,
   };
 }
 
@@ -11149,6 +11220,9 @@ function sanitizeCodexAutoDegradationCheck(value: unknown): CodexAutoDegradation
     models: Array.isArray(source.models)
       ? [...new Set(source.models.map((model) => String(model).trim()).filter(Boolean))]
       : [],
+    passive_enabled: Boolean(source.passive_enabled),
+    passive_threshold: Math.floor(Number(source.passive_threshold)) || 0,
+    passive_block_enabled: Boolean(source.passive_block_enabled),
   };
 }
 

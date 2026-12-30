@@ -30,6 +30,11 @@ const (
 
 	codexAutoDegradationCheckDefaultIntervalMinutes = 10
 	codexAutoDegradationCheckDefaultBlockMinutes    = 30
+	codexAutoDegradationCheckDefaultPassiveThreshold = 3
+	codexAutoDegradationCheckMinPassiveThreshold     = 1
+	codexAutoDegradationCheckMaxPassiveThreshold     = 20
+	codexAutoDegradationCheckSettingsCacheTTL        = 30 * time.Second
+	codexAutoDegradationCheckSettingsErrorTTL        = 5 * time.Second
 	// 运行器扫描周期：以分钟粒度发现到期账号，具体间隔由设置决定。
 	codexAutoDegradationCheckCycleInterval = time.Minute
 	// 每批最多 8 个账号，为每个账号预留一轮模型检测时间，另留调度余量。
@@ -45,23 +50,35 @@ const (
 	codexAutoDegradationStatusFailed    = "failed"
 )
 
-// CodexAutoDegradationCheckSettings 控制自动降智检测后台运行器。
-// 默认关闭，避免意外产生上游探测流量。
+// CodexAutoDegradationCheckSettings 控制自动降智检测后台运行器与实时被动降智检测。
+// 主动后台探针（Enabled）默认关闭，避免意外产生上游探测流量；
+// 被动检测（PassiveEnabled）仅观测真实上游响应头与 top_p，零额外流量，默认开启。
 type CodexAutoDegradationCheckSettings struct {
-	Enabled         bool     `json:"enabled"`
-	IntervalMinutes int      `json:"interval_minutes"`
-	BlockMinutes    int      `json:"block_minutes"`
-	Models          []string `json:"models"`
+	Enabled             bool     `json:"enabled"`
+	IntervalMinutes     int      `json:"interval_minutes"`
+	BlockMinutes        int      `json:"block_minutes"`
+	Models              []string `json:"models"`
+	PassiveEnabled      bool     `json:"passive_enabled"`
+	PassiveThreshold    int      `json:"passive_threshold"`
+	PassiveBlockEnabled bool     `json:"passive_block_enabled"`
 }
 
-// DefaultCodexAutoDegradationCheckSettings 返回缺省配置：关闭、10 分钟一检、
-// 降智封锁 30 分钟、默认检测模型 gpt-6.1-sol。
+type cachedCodexAutoDegradationCheckSettings struct {
+	settings  CodexAutoDegradationCheckSettings
+	expiresAt int64
+}
+
+// DefaultCodexAutoDegradationCheckSettings 返回缺省配置：主动探针关闭、10 分钟一检、
+// 降智封锁 30 分钟、默认检测模型 gpt-6.1-sol；被动双信号检测默认开启、连续 3 次封锁。
 func DefaultCodexAutoDegradationCheckSettings() *CodexAutoDegradationCheckSettings {
 	return &CodexAutoDegradationCheckSettings{
-		Enabled:         false,
-		IntervalMinutes: codexAutoDegradationCheckDefaultIntervalMinutes,
-		BlockMinutes:    codexAutoDegradationCheckDefaultBlockMinutes,
-		Models:          []string{"gpt-6.1-sol"},
+		Enabled:             false,
+		IntervalMinutes:     codexAutoDegradationCheckDefaultIntervalMinutes,
+		BlockMinutes:        codexAutoDegradationCheckDefaultBlockMinutes,
+		Models:              []string{"gpt-6.1-sol"},
+		PassiveEnabled:      true,
+		PassiveThreshold:    codexAutoDegradationCheckDefaultPassiveThreshold,
+		PassiveBlockEnabled: true,
 	}
 }
 
@@ -77,6 +94,13 @@ func ValidateCodexAutoDegradationCheckSettings(settings *CodexAutoDegradationChe
 	}
 	if settings.BlockMinutes < 1 {
 		return infraerrors.BadRequest("INVALID_CODEX_AUTO_DEGRADATION_CHECK_BLOCK", "block_minutes must be at least 1")
+	}
+	if settings.PassiveThreshold < 0 || settings.PassiveThreshold > codexAutoDegradationCheckMaxPassiveThreshold ||
+		(settings.PassiveEnabled && settings.PassiveThreshold < codexAutoDegradationCheckMinPassiveThreshold) {
+		return infraerrors.BadRequest(
+			"INVALID_CODEX_AUTO_DEGRADATION_CHECK_PASSIVE_THRESHOLD",
+			fmt.Sprintf("passive_threshold must be between %d and %d", codexAutoDegradationCheckMinPassiveThreshold, codexAutoDegradationCheckMaxPassiveThreshold),
+		)
 	}
 	if len(settings.Models) == 0 {
 		return infraerrors.BadRequest("INVALID_CODEX_AUTO_DEGRADATION_CHECK_MODELS", "models must not be empty")
@@ -128,6 +152,69 @@ func (s *SettingService) GetCodexAutoDegradationCheckSettings(ctx context.Contex
 	return &settings, nil
 }
 
+// GetCodexAutoDegradationCheckSettingsCached 返回自动/被动降智检测配置（30s 进程内缓存）。
+// 供请求热路径使用，DB 失败时回退最近已知值或默认值。
+func (s *SettingService) GetCodexAutoDegradationCheckSettingsCached(ctx context.Context) CodexAutoDegradationCheckSettings {
+	if s == nil {
+		return *DefaultCodexAutoDegradationCheckSettings()
+	}
+	now := time.Now().UnixNano()
+	if cached, ok := s.codexAutoDegradationCheckCache.Load().(*cachedCodexAutoDegradationCheckSettings); ok && cached != nil && now < cached.expiresAt {
+		return cloneCodexAutoDegradationCheckSettings(cached.settings)
+	}
+	val, _, _ := s.codexAutoDegradationCheckSF.Do("codex_auto_degradation_check", func() (any, error) {
+		if cached, ok := s.codexAutoDegradationCheckCache.Load().(*cachedCodexAutoDegradationCheckSettings); ok && cached != nil && time.Now().UnixNano() < cached.expiresAt {
+			return cached.settings, nil
+		}
+		loadCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if ctx != nil && ctx.Err() == nil {
+			loadCtx = ctx
+		}
+		loaded, err := s.GetCodexAutoDegradationCheckSettings(loadCtx)
+		if err != nil || loaded == nil {
+			fallback := *DefaultCodexAutoDegradationCheckSettings()
+			if prev, ok := s.codexAutoDegradationCheckCache.Load().(*cachedCodexAutoDegradationCheckSettings); ok && prev != nil {
+				fallback = prev.settings
+			}
+			s.storeCodexAutoDegradationCheckCache(fallback, codexAutoDegradationCheckSettingsErrorTTL)
+			return fallback, nil
+		}
+		s.storeCodexAutoDegradationCheckCache(*loaded, codexAutoDegradationCheckSettingsCacheTTL)
+		return *loaded, nil
+	})
+	if res, ok := val.(CodexAutoDegradationCheckSettings); ok {
+		return cloneCodexAutoDegradationCheckSettings(res)
+	}
+	return *DefaultCodexAutoDegradationCheckSettings()
+}
+
+func (s *SettingService) storeCodexAutoDegradationCheckCache(settings CodexAutoDegradationCheckSettings, ttl time.Duration) {
+	if s == nil {
+		return
+	}
+	s.codexAutoDegradationCheckCache.Store(&cachedCodexAutoDegradationCheckSettings{
+		settings:  cloneCodexAutoDegradationCheckSettings(settings),
+		expiresAt: time.Now().Add(ttl).UnixNano(),
+	})
+}
+
+func (s *SettingService) InvalidateCodexAutoDegradationCheckCache() {
+	if s == nil {
+		return
+	}
+	s.codexAutoDegradationCheckSF.Forget("codex_auto_degradation_check")
+	s.codexAutoDegradationCheckCache.Store((*cachedCodexAutoDegradationCheckSettings)(nil))
+}
+
+func cloneCodexAutoDegradationCheckSettings(in CodexAutoDegradationCheckSettings) CodexAutoDegradationCheckSettings {
+	out := in
+	if in.Models != nil {
+		out.Models = append([]string(nil), in.Models...)
+	}
+	return out
+}
+
 func normalizeCodexAutoDegradationCheckSettings(settings *CodexAutoDegradationCheckSettings) {
 	defaults := DefaultCodexAutoDegradationCheckSettings()
 	if settings.IntervalMinutes < 1 {
@@ -138,6 +225,9 @@ func normalizeCodexAutoDegradationCheckSettings(settings *CodexAutoDegradationCh
 	}
 	if len(settings.Models) == 0 {
 		settings.Models = defaults.Models
+	}
+	if settings.PassiveThreshold < codexAutoDegradationCheckMinPassiveThreshold || settings.PassiveThreshold > codexAutoDegradationCheckMaxPassiveThreshold {
+		settings.PassiveThreshold = defaults.PassiveThreshold
 	}
 }
 
@@ -554,7 +644,8 @@ func (s *CodexAutoDegradationCheckService) runAccountCheck(ctx context.Context, 
 		state.NextCheckAt = now.Add(interval)
 	case codexAutoDegradationStatusNormal:
 		state.NextCheckAt = now.Add(interval)
-		if account.TempUnschedulableUntil != nil && IsCodexAutoDegradationCheckReason(account.TempUnschedulableReason) {
+		if account.TempUnschedulableUntil != nil &&
+			(IsCodexAutoDegradationCheckReason(account.TempUnschedulableReason) || IsCodexPassiveDegradationReason(account.TempUnschedulableReason)) {
 			if s.rateLimitService == nil {
 				return errors.New("rate limit service unavailable for clearing auto degradation block")
 			}

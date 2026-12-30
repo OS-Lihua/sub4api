@@ -503,6 +503,7 @@ type OpenAIGatewayService struct {
 	openaiWSPassthroughDialerOnce  sync.Once
 	openaiModelTransientOnce       sync.Once
 	openaiVideoStoreOnce           sync.Once
+	codexPassiveDegradationOnce    sync.Once
 	agentIdentityTaskMu            sync.Mutex
 	openaiWSPool                   *openAIWSConnPool
 	openaiWSStateStore             OpenAIWSStateStore
@@ -512,6 +513,7 @@ type OpenAIGatewayService struct {
 	openaiAccountStats             *openAIAccountRuntimeStats
 	openaiModelTransient           *openAIAccountModelTransientState
 	openaiVideoStore               *openaivideo.Store
+	codexPassiveDegradation        *codexPassiveDegradationTracker
 	openaiVideoOptInCache          openAIVideoGroupOptInCache
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt atomic.Int64

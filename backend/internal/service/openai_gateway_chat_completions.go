@@ -493,6 +493,17 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	} else if handleErr == nil && account.IsShadow() && account.ParentAccountID != nil {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
+	if handleErr == nil && account.IsOpenAIOAuthLike() && !account.IsShadow() {
+		s.observeCodexPassiveDegradation(
+			ctx,
+			account,
+			upstreamModel,
+			upstreamResponseModelObserverFromContext(c),
+			resp.Header,
+			CodexPassiveTransportHTTP,
+			RequestBodySpecifiedTopP(responsesBody),
+		)
+	}
 
 	return result, handleErr
 }

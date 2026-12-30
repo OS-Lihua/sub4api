@@ -1384,6 +1384,15 @@ func (s *OpenAIGatewayService) forwardWithoutHostedWebSearch(ctx context.Context
 			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 				s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 			}
+			s.observeCodexPassiveDegradation(
+				ctx,
+				account,
+				upstreamModel,
+				upstreamResponseModelObserverFromContext(c),
+				resp.Header,
+				CodexPassiveTransportHTTP,
+				RequestBodySpecifiedTopP(body),
+			)
 		} else if account.IsShadow() && account.ParentAccountID != nil {
 			notifyOpenAIAutoReset(*account.ParentAccountID)
 		}

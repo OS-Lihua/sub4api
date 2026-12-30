@@ -1375,6 +1375,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					result.ImageOutputSizes = imageCounter.Sizes()
 					result.BillingModel = imageBillingModel
 				}
+				s.observeCodexPassiveDegradation(
+					ctx,
+					account,
+					mappedModel,
+					responseModelObserver,
+					nil,
+					CodexPassiveTransportWS,
+					RequestBodySpecifiedTopP(payload),
+				)
 				return result, nil
 			}
 		}

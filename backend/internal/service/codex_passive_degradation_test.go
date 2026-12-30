@@ -1,0 +1,318 @@
+package service
+
+import (
+	"context"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/MACOS-DO/sub4api/internal/config"
+	"github.com/stretchr/testify/require"
+)
+
+func TestClassifyCodexPassiveModel(t *testing.T) {
+	require.Equal(t, CodexPassiveModelAstra, ClassifyCodexPassiveModel("gpt-6.3-astra"))
+	require.Equal(t, CodexPassiveModelAstra, ClassifyCodexPassiveModel("openai/gpt-6.2-astra-fast"))
+	require.Equal(t, CodexPassiveModelAstra, ClassifyCodexPassiveModel("gpt-6-astra:high"))
+	require.Equal(t, CodexPassiveModelSol, ClassifyCodexPassiveModel("gpt-6.1-sol"))
+	require.Equal(t, CodexPassiveModelSol, ClassifyCodexPassiveModel("gpt-6.2-sol"))
+	require.Equal(t, CodexPassiveModelSol, ClassifyCodexPassiveModel("gpt-6-sol"))
+
+	for _, model := range []string{
+		"",
+		"gpt-6-luna",
+		"gpt-5.6-luna",
+		"openai/gpt-6-luna",
+		"gpt-image-1.5",
+		"gpt-image-2.6-sunburst",
+		"gpt-6.3-astra-mini",
+		"gpt-5.4",
+		"gpt-5.3-codex",
+		"gpt-5.3-codex-spark",
+		"o3-mini",
+		"solver-v1",
+		"claude-opus-4-6",
+	} {
+		require.Equal(t, CodexPassiveModelNotApplicable, ClassifyCodexPassiveModel(model), "model %q must be NotApplicable", model)
+	}
+}
+
+func TestEvaluateCodexPassiveDegradation_AstraHTTP(t *testing.T) {
+	t.Run("normal with safety-buffering header and top_p 1.0", func(t *testing.T) {
+		hdrs := http.Header{
+			"X-Codex-Safety-Buffering-Enabled":      []string{"true"},
+			"X-Codex-Safety-Buffering-Faster-Model": []string{"gpt-6-luna"},
+		}
+		obs := EvaluateCodexPassiveDegradation("gpt-6.3-astra", "gpt-6.3-astra", hdrs, CodexPassiveTransportHTTP, float64Ptr(1.0), false)
+		require.NotNil(t, obs)
+		require.False(t, obs.Degraded)
+		require.Equal(t, "safety_buffering_enabled", obs.Reason)
+		require.Equal(t, "gpt-6-luna", obs.SafetyBufferingFasterModel)
+		require.NotNil(t, obs.ObservedTopP)
+		require.InDelta(t, 1.0, *obs.ObservedTopP, 0.0001)
+	})
+
+	t.Run("degraded dual signal: header absent and top_p 0.98", func(t *testing.T) {
+		hdrs := http.Header{
+			"X-Request-Id": []string{"req_upstream_1"},
+		}
+		obs := EvaluateCodexPassiveDegradation("gpt-6.3-astra", "gpt-6.3-astra", hdrs, CodexPassiveTransportHTTP, float64Ptr(0.98), false)
+		require.NotNil(t, obs)
+		require.True(t, obs.Degraded)
+		require.Equal(t, "safety_buffering_absent_and_top_p_098", obs.Reason)
+		require.Nil(t, obs.SafetyBufferingEnabled)
+		require.NotNil(t, obs.ObservedTopP)
+		require.InDelta(t, 0.98, *obs.ObservedTopP, 0.0001)
+	})
+
+	t.Run("degraded explicit safety-buffering false", func(t *testing.T) {
+		hdrs := http.Header{
+			"X-Codex-Safety-Buffering-Enabled": []string{"false"},
+		}
+		obs := EvaluateCodexPassiveDegradation("gpt-6.3-astra", "gpt-6.3-astra", hdrs, CodexPassiveTransportHTTP, float64Ptr(0.98), false)
+		require.NotNil(t, obs)
+		require.True(t, obs.Degraded)
+		require.Equal(t, "safety_buffering_false", obs.Reason)
+	})
+
+	t.Run("conservative veto when header absent but top_p is 1.0", func(t *testing.T) {
+		hdrs := http.Header{
+			"X-Request-Id": []string{"req_upstream_2"},
+		}
+		obs := EvaluateCodexPassiveDegradation("gpt-6.3-astra", "gpt-6.3-astra", hdrs, CodexPassiveTransportHTTP, float64Ptr(1.0), false)
+		require.Nil(t, obs, "header absent with top_p=1.0 must stay conservative")
+	})
+
+	t.Run("explicit request top_p=0.98 does not trigger top_p-only false positive", func(t *testing.T) {
+		obs := EvaluateCodexPassiveDegradation("gpt-6.3-astra", "gpt-6.3-astra", http.Header{}, CodexPassiveTransportHTTP, float64Ptr(0.98), true)
+		require.Nil(t, obs)
+	})
+}
+
+func TestEvaluateCodexPassiveDegradation_SolHTTPAndWS(t *testing.T) {
+	t.Run("healthy gpt-6.1-sol with native top_p=0.98 and safety header is normal", func(t *testing.T) {
+		hdrs := http.Header{
+			"X-Codex-Safety-Buffering-Enabled":      []string{"true"},
+			"X-Codex-Safety-Buffering-Faster-Model": []string{"gpt-6-luna"},
+		}
+		obs := EvaluateCodexPassiveDegradation("gpt-6.1-sol", "gpt-6.1-sol", hdrs, CodexPassiveTransportHTTP, float64Ptr(0.98), false)
+		require.NotNil(t, obs)
+		require.False(t, obs.Degraded)
+		require.Equal(t, "safety_buffering_enabled", obs.Reason)
+	})
+
+	t.Run("degraded sol when safety header absent on HTTP response", func(t *testing.T) {
+		hdrs := http.Header{
+			"X-Codex-Turn-State": []string{"ts_1"},
+		}
+		obs := EvaluateCodexPassiveDegradation("gpt-6.1-sol", "gpt-6.1-sol", hdrs, CodexPassiveTransportHTTP, float64Ptr(0.98), false)
+		require.NotNil(t, obs)
+		require.True(t, obs.Degraded)
+		require.Equal(t, "safety_buffering_absent", obs.Reason)
+	})
+
+	t.Run("conservative veto on sol when safety header absent but top_p=1.0", func(t *testing.T) {
+		hdrs := http.Header{
+			"X-Request-Id": []string{"req_sol_1"},
+		}
+		obs := EvaluateCodexPassiveDegradation("gpt-6.2-sol", "gpt-6.2-sol", hdrs, CodexPassiveTransportHTTP, float64Ptr(1.0), false)
+		require.Nil(t, obs)
+	})
+
+	t.Run("WS sol with top_p=0.98 is always inconclusive", func(t *testing.T) {
+		obs := EvaluateCodexPassiveDegradation("gpt-6.1-sol", "gpt-6.1-sol", nil, CodexPassiveTransportWS, float64Ptr(0.98), false)
+		require.Nil(t, obs)
+	})
+}
+
+func TestEvaluateCodexPassiveDegradation_AstraWS(t *testing.T) {
+	obsDeg := EvaluateCodexPassiveDegradation("gpt-6.3-astra", "gpt-6.3-astra", nil, CodexPassiveTransportWS, float64Ptr(0.98), false)
+	require.NotNil(t, obsDeg)
+	require.True(t, obsDeg.Degraded)
+	require.Equal(t, "top_p_098", obsDeg.Reason)
+	require.Equal(t, "ws", obsDeg.Transport)
+
+	obsNorm := EvaluateCodexPassiveDegradation("gpt-6.3-astra", "gpt-6.3-astra", nil, CodexPassiveTransportWS, float64Ptr(1.0), false)
+	require.NotNil(t, obsNorm)
+	require.False(t, obsNorm.Degraded)
+	require.Equal(t, "top_p_1_0", obsNorm.Reason)
+
+	obsExplicit := EvaluateCodexPassiveDegradation("gpt-6.3-astra", "gpt-6.3-astra", nil, CodexPassiveTransportWS, float64Ptr(0.98), true)
+	require.Nil(t, obsExplicit)
+}
+
+func TestUpstreamResponseModelObserverTopP(t *testing.T) {
+	obs := &upstreamResponseModelObserver{}
+	// Delta events do not populate top_p
+	obs.ObserveOpenAI([]byte(`{"type":"response.output_text.delta","delta":"top_p: 0.98"}`), "response.output_text.delta")
+	_, ok := obs.TopP()
+	require.False(t, ok)
+
+	// response.created captures response.top_p
+	obs.ObserveOpenAI([]byte(`{"type":"response.created","response":{"model":"gpt-6.3-astra","top_p":0.98}}`), "response.created")
+	tp, ok := obs.TopP()
+	require.True(t, ok)
+	require.InDelta(t, 0.98, tp, 0.0001)
+	require.Equal(t, "gpt-6.3-astra", obs.Model())
+
+	// Non-streaming JSON captures top-level top_p
+	nonStreamObs := &upstreamResponseModelObserver{}
+	nonStreamObs.ObserveOpenAI([]byte(`{"id":"resp_1","model":"gpt-6.3-astra","top_p":1.0}`), "")
+	tp2, ok := nonStreamObs.TopP()
+	require.True(t, ok)
+	require.InDelta(t, 1.0, tp2, 0.0001)
+
+	require.True(t, RequestBodySpecifiedTopP([]byte(`{"model":"gpt-6.3-astra","top_p":0.98}`)))
+	require.False(t, RequestBodySpecifiedTopP([]byte(`{"model":"gpt-6.3-astra","top_p":null}`)))
+	require.False(t, RequestBodySpecifiedTopP([]byte(`{"model":"gpt-6.3-astra"}`)))
+}
+
+func TestCodexPassiveDegradationTrackerStreakBlockAndRecovery(t *testing.T) {
+	baseTime := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	now := baseTime
+	tracker := newCodexPassiveDegradationTracker()
+	tracker.now = func() time.Time { return now }
+
+	account := &Account{
+		ID:       42,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Status:   StatusActive,
+	}
+	settings := CodexAutoDegradationCheckSettings{
+		Enabled:             false,
+		IntervalMinutes:     10,
+		BlockMinutes:        30,
+		Models:              []string{"gpt-6.1-sol"},
+		PassiveEnabled:      true,
+		PassiveThreshold:    3,
+		PassiveBlockEnabled: true,
+	}
+
+	degObs := EvaluateCodexPassiveDegradation(
+		"gpt-6.3-astra",
+		"gpt-6.3-astra",
+		http.Header{"X-Request-Id": []string{"req_1"}},
+		CodexPassiveTransportHTTP,
+		float64Ptr(0.98),
+		false,
+	)
+	require.NotNil(t, degObs)
+
+	// 1st degraded signal: persisted, not blocked yet
+	tr1 := tracker.record(account, degObs, settings)
+	require.True(t, tr1.shouldPersist)
+	require.False(t, tr1.shouldBlock)
+	require.Equal(t, 1, tr1.state.ConsecutiveDegraded)
+	require.Equal(t, "degraded", tr1.state.Status)
+
+	// 2nd degraded signal: persisted, still below threshold
+	now = now.Add(5 * time.Second)
+	tr2 := tracker.record(account, degObs, settings)
+	require.True(t, tr2.shouldPersist)
+	require.False(t, tr2.shouldBlock)
+	require.Equal(t, 2, tr2.state.ConsecutiveDegraded)
+
+	// 3rd degraded signal: reaches threshold -> triggers 30m temp-unschedulable
+	now = now.Add(5 * time.Second)
+	tr3 := tracker.record(account, degObs, settings)
+	require.True(t, tr3.shouldPersist)
+	require.True(t, tr3.shouldBlock)
+	require.Equal(t, 3, tr3.state.ConsecutiveDegraded)
+	require.Equal(t, now.Add(30*time.Minute), tr3.blockUntil)
+	require.True(t, IsCodexPassiveDegradationReason(tr3.blockReason))
+
+	// 4th degraded signal while already blocked: does not spam SetTempUnschedulable
+	now = now.Add(5 * time.Second)
+	tr4 := tracker.record(account, degObs, settings)
+	require.True(t, tr4.shouldPersist)
+	require.False(t, tr4.shouldBlock)
+	require.Equal(t, 4, tr4.state.ConsecutiveDegraded)
+
+	// Normal observation resets streak and signals unblock when account holds passive block
+	account.TempUnschedulableUntil = &tr3.blockUntil
+	account.TempUnschedulableReason = tr3.blockReason
+	normObs := EvaluateCodexPassiveDegradation(
+		"gpt-6.3-astra",
+		"gpt-6.3-astra",
+		http.Header{"X-Codex-Safety-Buffering-Enabled": []string{"true"}},
+		CodexPassiveTransportHTTP,
+		float64Ptr(1.0),
+		false,
+	)
+	require.NotNil(t, normObs)
+
+	now = now.Add(5 * time.Second)
+	trNorm := tracker.record(account, normObs, settings)
+	require.True(t, trNorm.shouldPersist)
+	require.True(t, trNorm.shouldUnblock)
+	require.Equal(t, 0, trNorm.state.ConsecutiveDegraded)
+	require.Equal(t, "normal", trNorm.state.Status)
+	require.Nil(t, trNorm.state.BlockedUntil)
+
+	// Subsequent healthy observation within 30s is throttled from DB persistence
+	account.TempUnschedulableUntil = nil
+	account.TempUnschedulableReason = ""
+	now = now.Add(5 * time.Second)
+	trThrottled := tracker.record(account, normObs, settings)
+	require.False(t, trThrottled.shouldPersist)
+	require.False(t, trThrottled.shouldBlock)
+	require.False(t, trThrottled.shouldUnblock)
+
+	// After 30s healthy observation persists again
+	now = now.Add(31 * time.Second)
+	trAfterTTL := tracker.record(account, normObs, settings)
+	require.True(t, trAfterTTL.shouldPersist)
+}
+
+func TestOpenAIGatewayObserveCodexPassiveDegradation_Integration(t *testing.T) {
+	account := Account{
+		ID:       77,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Status:   StatusActive,
+	}
+	repo := newCodexDegradationRepoStub(&account)
+	settingRepo := &upstreamBillingProbeSettingRepo{
+		values: map[string]string{
+			SettingKeyCodexAutoDegradationCheck: `{"enabled":false,"interval_minutes":10,"block_minutes":30,"models":["gpt-6.1-sol"],"passive_enabled":true,"passive_threshold":2,"passive_block_enabled":true}`,
+		},
+	}
+	settingSvc := NewSettingService(settingRepo, &config.Config{})
+	gw := &OpenAIGatewayService{
+		accountRepo:    repo,
+		settingService: settingSvc,
+	}
+
+	obs := &upstreamResponseModelObserver{}
+	obs.ObserveOpenAI([]byte(`{"type":"response.created","response":{"model":"gpt-6.3-astra","top_p":0.98}}`), "response.created")
+	hdrs := http.Header{"X-Request-Id": []string{"req_integ_1"}}
+
+	// 1st degraded turn: records streak 1/2, no block
+	gw.observeCodexPassiveDegradation(context.Background(), &account, "gpt-6.3-astra", obs, hdrs, CodexPassiveTransportHTTP, false)
+	require.Eventually(t, func() bool {
+		repo.mu.Lock()
+		defer repo.mu.Unlock()
+		st := decodeCodexPassiveDegradationState(repo.accounts[77].Extra)
+		return st != nil && st.ConsecutiveDegraded == 1 && st.Status == "degraded"
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Empty(t, repo.setCalls)
+
+	// 2nd degraded turn: hits threshold 2/2 -> sets temp unschedulable
+	gw.observeCodexPassiveDegradation(context.Background(), &account, "gpt-6.3-astra", obs, hdrs, CodexPassiveTransportHTTP, false)
+	require.Eventually(t, func() bool {
+		repo.mu.Lock()
+		defer repo.mu.Unlock()
+		return len(repo.setCalls) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	repo.mu.Lock()
+	call := repo.setCalls[0]
+	st := decodeCodexPassiveDegradationState(repo.accounts[77].Extra)
+	repo.mu.Unlock()
+	require.Equal(t, int64(77), call.accountID)
+	require.True(t, IsCodexPassiveDegradationReason(call.reason))
+	require.NotNil(t, st)
+	require.Equal(t, 2, st.ConsecutiveDegraded)
+	require.Equal(t, "safety_buffering_absent_and_top_p_098", st.Reason)
+}

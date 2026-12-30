@@ -536,6 +536,15 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 		}
+		s.observeCodexPassiveDegradation(
+			ctx,
+			account,
+			upstreamPassthroughModel,
+			upstreamResponseModelObserverFromContext(c),
+			resp.Header,
+			CodexPassiveTransportHTTP,
+			RequestBodySpecifiedTopP(body),
+		)
 	} else if account.ParentAccountID != nil {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
