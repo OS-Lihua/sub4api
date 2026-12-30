@@ -886,6 +886,12 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		extra["codex_ticket_harvest_enabled"] = account.Extra["codex_ticket_harvest_enabled"] != false
 		extra["codex_ticket_harvest_models"] = filterSchedulerCodexTicketModels(account.Extra["codex_ticket_harvest_models"])
 	}
+	if override := account.CodexVideoReadBridgeOverride(); override != nil {
+		if extra == nil {
+			extra = make(map[string]any)
+		}
+		extra[service.CodexVideoReadBridgeExtraKey] = *override
+	}
 	return service.Account{
 		ID:                      account.ID,
 		Name:                    account.Name,
@@ -999,7 +1005,7 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
 	// the full account. Dropping it silently falls back to the platform threshold.
 	// BPS admission also needs workspace identity and JWT expiry before hydration;
 	// neither access_token nor refresh_token belongs in this metadata projection.
-	keys := []string{"model_mapping", "compact_model_mapping", "api_key", "project_id", "oauth_type", "plan_type", "account_scheduling_threshold", "chatgpt_account_id", "expires_at"}
+	keys := []string{"model_mapping", "compact_model_mapping", "api_key", "project_id", "oauth_type", "plan_type", "account_scheduling_threshold", "chatgpt_account_id", "expires_at", "openai_capabilities", "base_url"}
 	filtered := make(map[string]any)
 	for _, key := range keys {
 		if value, ok := credentials[key]; ok && value != nil {
@@ -1065,6 +1071,10 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		// 走网关报 no available accounts"。
 		"openai_passthrough",
 		"openai_oauth_passthrough",
+		// OpenAI video_read 账号级桥接开关必须进投影：候选过滤按
+		// CodexVideoReadBridgeOverride 判断 OAuth 与 API Key 账号是否显式启用/禁用 video_read。
+		service.CodexVideoReadBridgeExtraKey,
+		service.CodexVideoReadBridgeLegacyExtraKey,
 		"codex_fingerprint_mode",
 		"codex_fingerprint_seed",
 		"codex_allow_without_ticket",
