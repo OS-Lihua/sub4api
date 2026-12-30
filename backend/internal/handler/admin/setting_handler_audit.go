@@ -2,6 +2,7 @@ package admin
 
 import (
 	"log/slog"
+	"reflect"
 
 	"github.com/MACOS-DO/sub4api/internal/handler/dto"
 	"github.com/MACOS-DO/sub4api/internal/server/middleware"
@@ -487,6 +488,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.OpenAICodexTicketEnabled != after.OpenAICodexTicketEnabled {
 		changed = append(changed, "openai_codex_ticket_enabled")
+	}
+	if req.CodexVideoRead != nil && !reflect.DeepEqual(before.CodexVideoRead, after.CodexVideoRead) {
+		changed = append(changed, service.SettingKeyCodexVideoRead)
 	}
 	// 自动降智检测：after 为 nil 表示本次请求未携带该配置（不修改），不计变更。
 	if req.CodexAutoDegradationCheck != nil &&

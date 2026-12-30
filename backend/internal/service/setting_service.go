@@ -164,6 +164,7 @@ type SettingService struct {
 	openAIAPIKeyHealthBreakerCache    atomic.Value // *cachedOpenAIAPIKeyHealthBreakerSettings
 	codexAutoDegradationCheckCache    atomic.Value // *cachedCodexAutoDegradationCheckSettings
 	codexAutoDegradationCheckSF       singleflight.Group
+	codexVideoReadCache               codexVideoReadCache
 
 	channelMonitorRuntimeListenersMu sync.Mutex
 	channelMonitorRuntimeListeners   []func()

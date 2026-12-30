@@ -264,6 +264,8 @@ type UpdateSettingsRequest struct {
 	OpenAICodexTicketHarvestProxyURL       string  `json:"openai_codex_ticket_harvest_proxy_url"`
 	OpenAICodexTicketPromptTemplate        *string `json:"openai_codex_ticket_prompt_template"`
 
+	CodexVideoRead *service.CodexVideoReadSettings `json:"codex_video_read"`
+
 	// 自动降智检测运行器配置（nil = 不修改，非 nil = 整体校验后替换）。
 	CodexAutoDegradationCheck *service.CodexAutoDegradationCheckSettings `json:"codex_auto_degradation_check"`
 
@@ -519,6 +521,24 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	// Changing only the switch must not reset limits. An explicit null on
+	// either limit restores the deployment value for that field.
+	if next, prev := req.CodexVideoRead, previousSettings.CodexVideoRead; next != nil && prev != nil {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(sentFields[service.SettingKeyCodexVideoRead], &fields); err != nil {
+			response.BadRequest(c, "Invalid codex_video_read settings")
+			return
+		}
+		if _, ok := fields["mode"]; !ok {
+			next.Mode = prev.Mode
+		}
+		if _, ok := fields["max_concurrency"]; !ok {
+			next.MaxConcurrency = prev.MaxConcurrency
+		}
+		if _, ok := fields["max_working_bytes"]; !ok {
+			next.MaxWorkingBytes = prev.MaxWorkingBytes
+		}
 	}
 	previousAuthSourceDefaults, err := h.settingService.GetAuthSourceDefaultSettings(c.Request.Context())
 	if err != nil {
@@ -1536,6 +1556,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		// 系统全局 platform quota 默认值（整体替换语义）
 		DefaultPlatformQuotas:       req.DefaultPlatformQuotas,
 		AccountSchedulingThresholds: req.AccountSchedulingThresholds,
+		CodexVideoRead:              req.CodexVideoRead,
 
 		// 自动降智检测（nil = 本次请求未携带，buildSystemSettingsUpdates 跳过写入）
 		CodexAutoDegradationCheck: req.CodexAutoDegradationCheck,
@@ -2405,6 +2426,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		OpenAICodexTicketHarvestProxyConfigured:                strings.TrimSpace(updatedSettings.OpenAICodexTicketHarvestProxyURL) != "",
 		OpenAICodexTicketPromptTemplate:                        service.EffectiveCodexProbeTemplate(updatedSettings.OpenAICodexTicketPromptTemplate),
 		OpenAICodexTicketPromptTemplateDefault:                 service.DefaultCodexProbeTemplate(),
+		CodexVideoRead:                                         updatedSettings.CodexVideoRead,
+		CodexVideoReadDefaults:                                 h.settingService.CodexVideoReadDefaults(),
 		CodexAutoDegradationCheck:                              updatedSettings.CodexAutoDegradationCheck,
 		MinCodexVersion:                                        updatedSettings.MinCodexVersion,
 		MaxCodexVersion:                                        updatedSettings.MaxCodexVersion,

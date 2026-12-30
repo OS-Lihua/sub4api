@@ -757,9 +757,48 @@ func TestAggregateUserQuotaAcrossMultipleAPIKeys(t *testing.T) {
 	_ = doDelete(s, bob, bobID)
 }
 
+func TestVideoReadDefaultConcurrentLimits(t *testing.T) {
+	s := NewStoreWithReadLimits(0, 0)
+	defer s.Stop()
+
+	// Hold all successful leases until every contender has attempted admission.
+	var leases [64]*WorkingLease
+	var wg sync.WaitGroup
+	for i := range leases {
+		wg.Go(func() {
+			lease, err := s.AcquireWorkingLease()
+			if err != nil {
+				if _, ok := errors.AsType[MemoryLimitError](err); !ok {
+					t.Errorf("AcquireWorkingLease: %v", err)
+				}
+				return
+			}
+			leases[i] = lease
+			if err := lease.AddFrameBytes(16 << 20); err != nil {
+				t.Errorf("AddFrameBytes: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if got := s.ActiveReads(); got != 32 {
+		t.Fatalf("active reads = %d, want 32", got)
+	}
+	if got := s.WorkingUsed(); got != 512<<20 {
+		t.Fatalf("working bytes = %d, want 512 MiB", got)
+	}
+	if err := s.NewWorkingLease().AddReadBytes(1); err == nil {
+		t.Fatal("expected the shared budget to reject one additional byte")
+	}
+	for _, lease := range leases {
+		lease.ReleaseAll()
+	}
+	if s.ActiveReads() != 0 || s.WorkingUsed() != 0 {
+		t.Fatal("video_read reservations leaked after release")
+	}
+}
+
 func TestSharedWorkingLeaseBoundsConcurrentFrameAndReplayMemory(t *testing.T) {
-	s := NewStore()
-	s.maxWorking = 1024
+	s := NewStoreWithReadLimits(2, 1024)
 	defer s.Stop()
 
 	l1 := s.NewWorkingLease()
@@ -799,7 +838,6 @@ func TestSharedWorkingLeaseBoundsConcurrentFrameAndReplayMemory(t *testing.T) {
 	}
 
 	// AcquireWorkingLease bounds concurrent active video_read inspection loops.
-	s.maxActiveReads = 2
 	slot1, err := s.AcquireWorkingLease()
 	if err != nil {
 		t.Fatalf("AcquireWorkingLease 1: %v", err)

@@ -298,6 +298,10 @@ gateway:
   # 直连 OAuth 的上下文池模式会在一次视频读取中复用同一条 WSv2 连接进行推理。
   # 上传和 MCP 抽帧仍走 HTTP。若 WS 因消息过大拒绝请求，本次读取改用同账号 HTTP 发送完整上下文。
   #
+  # Admin Settings > Gateway > Codex can override the deployment defaults without a restart.
+  # Disable blocks all new hosted uploads and reads, including account and channel opt-ins.
+  # 管理员可在「系统设置 → 网关服务 → Codex 设置」覆盖部署默认值，保存后无需重启。
+  # 选择「停用」会停止所有账号和渠道的新上传和读取。「跟随部署配置」沿用下方开关。
   # Default false keeps /v1/files disabled and passes /v1/responses requests untouched.
   # Can also be overridden per channel (features_config.codex_video_read_bridge) or per
   # account (extra.codex_video_read_bridge) with account -> channel -> global precedence.
@@ -307,6 +311,15 @@ gateway:
   # 或账号 extra.codex_video_read_bridge 按「账号 -> 渠道 -> 全局」优先级覆写。
   # 暂存 MP4 仅驻留单实例进程内存（不落盘、不写 Redis），多副本部署需在负载均衡层按 Authorization 保持会话亲和。
   codex_video_read_bridge_enabled: false
+  # Clear either admin limit to inherit its YAML/environment value.
+  # 后台的并发和内存可分别留空，留空的项沿用 YAML 或环境变量。
+  # Per-instance limits shared by all hosted video_read requests, including account and channel opt-ins.
+  # Each inspection holds one slot across all model and MCP turns. A full pool returns HTTP 503.
+  # 单实例内所有账号共享并发名额，包括通过账号或渠道开启的桥接。每次读取跨多轮推理和抽帧占一个名额，满额返回 503。
+  codex_video_read_max_concurrency: 32
+  # Shared working memory in bytes (512 MiB) for frames, replay and request/response buffers.
+  # 抽帧、上下文回放和请求响应缓冲区共享的处理内存预算（字节），与 128 MiB 的 MP4 暂存额度独立。
+  codex_video_read_max_working_bytes: 536870912
   # Optional: template file used to build the final top-level Codex `instructions`.
   # 可选：用于构建最终 Codex 顶层 `instructions` 的模板文件路径。
   #

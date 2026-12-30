@@ -4502,6 +4502,11 @@
               </h2>
             </div>
             <div class="p-6 space-y-4">
+                <CodexVideoReadControls
+                  v-model="form.codex_video_read"
+                  :defaults="form.codex_video_read_defaults"
+                  :disabled="saving"
+                />
                 <div class="flex items-center justify-between gap-4">
                   <div class="min-w-0">
                     <h3 class="text-base font-semibold text-gray-900 dark:text-white">
@@ -9229,6 +9234,7 @@
 
 <script setup lang="ts">
 import CodexTicketCadenceSettings from '@/components/admin/account/CodexTicketCadenceSettings.vue'
+import CodexVideoReadControls from '@/components/admin/settings/CodexVideoReadControls.vue'
 import { ref, reactive, computed, onMounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
@@ -9251,6 +9257,7 @@ import type {
   AuthSourceDefaultsState,
   AuthSourceType,
   CodexAutoDegradationCheckSettings,
+  CodexVideoReadSettings,
   SystemSettings,
   UpdateSettingsRequest,
   DefaultSubscriptionSetting,
@@ -10025,6 +10032,12 @@ type SettingsForm = Omit<
 
 const schedulingThresholdPlatforms = SCHEDULING_THRESHOLD_PLATFORMS;
 
+let savedVideoRead: CodexVideoReadSettings = {
+  mode: "inherit",
+  max_concurrency: null,
+  max_working_bytes: null,
+};
+
 const form = reactive<SettingsForm>({
   registration_enabled: true,
   email_verify_enabled: false,
@@ -10292,6 +10305,12 @@ const form = reactive<SettingsForm>({
   openai_codex_ticket_prompt_template_default: "",
   openai_codex_ticket_harvest_proxy_url: "",
   openai_codex_ticket_harvest_proxy_configured: false,
+  codex_video_read: { ...savedVideoRead },
+  codex_video_read_defaults: {
+    enabled: false,
+    max_concurrency: 32,
+    max_working_bytes: 512 * 1024 * 1024,
+  },
   // 自动降智检测（默认关闭；loadSettings 会用后端回显覆盖）
   codex_auto_degradation_check: {
     enabled: false,
@@ -11551,6 +11570,7 @@ async function loadSettings() {
     if (settings.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
     }
+    savedVideoRead = { ...form.codex_video_read };
     form.codex_auto_degradation_check = normalizeCodexAutoDegradationCheck(
       settings.codex_auto_degradation_check,
     );
@@ -11812,6 +11832,23 @@ const siteBillingModeHint = computed(() =>
 );
 
 async function saveSettings() {
+  const video = form.codex_video_read;
+  const videoPatch: Partial<CodexVideoReadSettings> = {};
+  if (video.mode !== savedVideoRead.mode) videoPatch.mode = video.mode;
+  if (video.max_concurrency !== savedVideoRead.max_concurrency) {
+    videoPatch.max_concurrency = video.max_concurrency;
+  }
+  if (video.max_working_bytes !== savedVideoRead.max_working_bytes) {
+    videoPatch.max_working_bytes = video.max_working_bytes;
+  }
+  const { max_concurrency: slots, max_working_bytes: bytes } = videoPatch;
+  if (
+    (slots != null && (!Number.isSafeInteger(slots) || slots < 1)) ||
+    (bytes != null && (!Number.isSafeInteger(bytes) || bytes < 1 || bytes % (1024 * 1024) !== 0))
+  ) {
+    appStore.showError(t("admin.settings.codexVideoRead.invalidLimits"));
+    return;
+  }
   const cadence = codexTicketCadenceRef.value;
   try {
     if (activeTab.value === "gateway" || cadence?.isDirty?.()) cadence?.validate?.();
@@ -12327,6 +12364,8 @@ async function saveSettings() {
       allow_user_view_error_requests: form.allow_user_view_error_requests,
     };
 
+    if (Object.keys(videoPatch).length) payload.codex_video_read = videoPatch;
+
     // 仅当 openai_fast_policy_settings 已成功从后端加载时才回写，
     // 否则省略整个字段，让后端保留既有规则（含默认值）。
     if (openaiFastPolicyLoaded.value) {
@@ -12376,6 +12415,7 @@ async function saveSettings() {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    savedVideoRead = { ...form.codex_video_read };
     if (updated.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
     }

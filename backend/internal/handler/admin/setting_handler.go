@@ -313,6 +313,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		OpenAICodexTicketHarvestProxyConfigured:                strings.TrimSpace(settings.OpenAICodexTicketHarvestProxyURL) != "",
 		OpenAICodexTicketPromptTemplate:                        service.EffectiveCodexProbeTemplate(settings.OpenAICodexTicketPromptTemplate),
 		OpenAICodexTicketPromptTemplateDefault:                 service.DefaultCodexProbeTemplate(),
+		CodexVideoRead:                                         settings.CodexVideoRead,
+		CodexVideoReadDefaults:                                 h.settingService.CodexVideoReadDefaults(),
 		CodexAutoDegradationCheck:                              settings.CodexAutoDegradationCheck,
 		MinCodexVersion:                                        settings.MinCodexVersion,
 		MaxCodexVersion:                                        settings.MaxCodexVersion,

@@ -65,6 +65,12 @@ const DefaultUpstreamResponseReadMaxBytes int64 = 128 * 1024 * 1024
 // 可通过 gateway.models_list_read_max_bytes 配置项覆盖。
 const DefaultModelsListReadMaxBytes int64 = 8 * 1024 * 1024
 
+// Per-instance limits for hosted video_read, independent of MP4 staging.
+const (
+	DefaultCodexVideoReadMaxConcurrency        = 32
+	DefaultCodexVideoReadMaxWorkingBytes int64 = 512 << 20
+)
+
 type Config struct {
 	Server                  ServerConfig                  `mapstructure:"server"`
 	Log                     LogConfig                     `mapstructure:"log"`
@@ -1030,6 +1036,10 @@ type GatewayConfig struct {
 	// 默认关闭（需显式开启）；对直连 OpenAI OAuth 生效，OpenAI API Key 账号需在账号级显式开启 `extra.codex_video_read_bridge=true`。
 	// 暂存文件仅驻留当前实例内存（不落盘、不写入 Redis），多副本部署需在网关/负载均衡层按 Authorization 头保持副本亲和。
 	CodexVideoReadBridgeEnabled bool `mapstructure:"codex_video_read_bridge_enabled"`
+	// 单实例所有账号共享的 video_read 并发上限，每次完整的视频读取占用一个名额。
+	CodexVideoReadMaxConcurrency int `mapstructure:"codex_video_read_max_concurrency"`
+	// 单实例所有 video_read 请求共享的处理内存预算（字节），不含 MP4 暂存。
+	CodexVideoReadMaxWorkingBytes int64 `mapstructure:"codex_video_read_max_working_bytes"`
 	// ForcedCodexInstructionsTemplateFile: 服务端强制附加到 Codex 顶层 instructions 的模板文件路径。
 	// 模板渲染后会直接覆盖最终 instructions；若需要保留客户端 system 转换结果，请在模板中显式引用 {{ .ExistingInstructions }}。
 	ForcedCodexInstructionsTemplateFile string `mapstructure:"forced_codex_instructions_template_file"`
@@ -2459,6 +2469,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.disable_codex_originator_normalization", false)
 	viper.SetDefault("gateway.codex_image_generation_bridge_enabled", false)
 	viper.SetDefault("gateway.codex_video_read_bridge_enabled", false)
+	viper.SetDefault("gateway.codex_video_read_max_concurrency", DefaultCodexVideoReadMaxConcurrency)
+	viper.SetDefault("gateway.codex_video_read_max_working_bytes", DefaultCodexVideoReadMaxWorkingBytes)
 	viper.SetDefault("gateway.openai_passthrough_allow_timeout_headers", false)
 	viper.SetDefault("gateway.openai_compact_model", "gpt-5.5")
 	// Ticket harvesting is opt-in; explicit settings or YAML/env can enable it.
@@ -3392,6 +3404,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.ProxyProbeResponseReadMaxBytes <= 0 {
 		return fmt.Errorf("gateway.proxy_probe_response_read_max_bytes must be positive")
+	}
+	if c.Gateway.CodexVideoReadMaxConcurrency <= 0 {
+		return fmt.Errorf("gateway.codex_video_read_max_concurrency must be positive")
+	}
+	if c.Gateway.CodexVideoReadMaxWorkingBytes <= 0 {
+		return fmt.Errorf("gateway.codex_video_read_max_working_bytes must be positive")
 	}
 	if c.Gateway.ResponseHeaderTimeout < 0 {
 		return fmt.Errorf("gateway.response_header_timeout must be non-negative")

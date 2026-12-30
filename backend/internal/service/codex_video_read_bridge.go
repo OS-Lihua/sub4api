@@ -226,11 +226,38 @@ func (s *OpenAIGatewayService) VideoStore() *openaivideo.Store {
 		return nil
 	}
 	s.openaiVideoStoreOnce.Do(func() {
-		if s.openaiVideoStore == nil {
-			s.openaiVideoStore = openaivideo.NewStore()
+		if s.openaiVideoStore != nil {
+			return
 		}
+		defaults := codexVideoReadDefaults(s.cfg)
+		s.openaiVideoStore = openaivideo.NewStoreWithReadLimits(defaults.MaxConcurrency, defaults.MaxWorkingBytes)
 	})
 	return s.openaiVideoStore
+}
+
+var ErrCodexVideoReadDisabled = errors.New("Server-side video_read is disabled")
+
+// AcquireVideoReadLease applies the latest instance limits after user and
+// account admission. Existing leases and uploaded files stay in the same store.
+func (s *OpenAIGatewayService) AcquireVideoReadLease(ctx context.Context) (*openaivideo.WorkingLease, error) {
+	override := s.settingService.codexVideoReadOverrides(ctx)
+	if override.Mode == videoReadDisabled {
+		return nil, ErrCodexVideoReadDisabled
+	}
+	limits := codexVideoReadDefaults(s.cfg)
+	if override.MaxConcurrency != nil {
+		limits.MaxConcurrency = *override.MaxConcurrency
+	}
+	if override.MaxWorkingBytes != nil {
+		limits.MaxWorkingBytes = *override.MaxWorkingBytes
+	}
+	return s.VideoStore().AcquireWorkingLeaseWithLimits(limits.MaxConcurrency, limits.MaxWorkingBytes)
+}
+
+// IsCodexVideoReadDisabled is the explicit admin stop, including opt-in
+// accounts. It is distinct from an inherited deployment default of false.
+func (s *OpenAIGatewayService) IsCodexVideoReadDisabled(ctx context.Context) bool {
+	return s != nil && s.settingService.codexVideoReadOverrides(ctx).Mode == videoReadDisabled
 }
 
 // IsOpenAIOAuthRoutedToPlugin reports whether an account's OpenAI OAuth traffic
@@ -240,7 +267,14 @@ func (s *OpenAIGatewayService) IsOpenAIOAuthRoutedToPlugin(account *Account) boo
 }
 
 func (s *OpenAIGatewayService) isCodexVideoReadBridgeEnabledForGroupID(ctx context.Context, groupID *int64) bool {
-	if s != nil && s.channelService != nil && groupID != nil {
+	if s == nil {
+		return false
+	}
+	policy := s.settingService.codexVideoReadOverrides(ctx)
+	if policy.Mode == videoReadDisabled {
+		return false
+	}
+	if s.channelService != nil && groupID != nil {
 		ch, err := s.channelService.GetChannelForGroupStrict(ctx, *groupID)
 		if err != nil {
 			slog.Warn("failed to resolve codex video read bridge channel override", "group_id", *groupID, "error", err)
@@ -250,7 +284,7 @@ func (s *OpenAIGatewayService) isCodexVideoReadBridgeEnabledForGroupID(ctx conte
 			return *override
 		}
 	}
-	return s != nil && s.cfg != nil && s.cfg.Gateway.CodexVideoReadBridgeEnabled
+	return policy.Mode == videoReadEnabled || (s.cfg != nil && s.cfg.Gateway.CodexVideoReadBridgeEnabled)
 }
 
 // IsCodexVideoReadBridgeEnabled evaluates account -> channel -> global precedence
@@ -261,7 +295,7 @@ func (s *OpenAIGatewayService) isCodexVideoReadBridgeEnabledForGroupID(ctx conte
 // consulted.
 func (s *OpenAIGatewayService) IsCodexVideoReadBridgeEnabled(ctx context.Context, account *Account, apiKey *APIKey) bool {
 	if account != nil {
-		if account.Platform != PlatformOpenAI {
+		if account.Platform != PlatformOpenAI || s.IsCodexVideoReadDisabled(ctx) {
 			return false
 		}
 		if override := account.CodexVideoReadBridgeOverride(); override != nil {
@@ -308,6 +342,9 @@ func (s *OpenAIGatewayService) IsCodexVideoReadBridgeEnabledForAPIKey(ctx contex
 		return false
 	}
 	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if s.IsCodexVideoReadDisabled(ctx) {
 		return false
 	}
 	if s.IsCodexVideoReadBridgeEnabled(ctx, nil, apiKey) {
@@ -391,6 +428,9 @@ func openAIVideoReadAccountBridgeVetoReason(
 	}
 	if svc != nil && svc.IsOpenAIOAuthRoutedToPlugin(account) {
 		return "video_read_plugin_routed"
+	}
+	if svc.IsCodexVideoReadDisabled(ctx) {
+		return "video_read_bridge_disabled"
 	}
 	if override := account.CodexVideoReadBridgeOverride(); override != nil {
 		if !*override {

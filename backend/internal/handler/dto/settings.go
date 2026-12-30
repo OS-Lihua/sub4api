@@ -227,6 +227,9 @@ type SystemSettings struct {
 	OpenAICodexTicketPromptTemplate         string `json:"openai_codex_ticket_prompt_template"`
 	OpenAICodexTicketPromptTemplateDefault  string `json:"openai_codex_ticket_prompt_template_default"`
 
+	CodexVideoRead         *service.CodexVideoReadSettings `json:"codex_video_read"`
+	CodexVideoReadDefaults service.CodexVideoReadDefaults  `json:"codex_video_read_defaults"`
+
 	// 自动降智检测运行器配置（默认关闭）
 	CodexAutoDegradationCheck *service.CodexAutoDegradationCheckSettings `json:"codex_auto_degradation_check"`
 

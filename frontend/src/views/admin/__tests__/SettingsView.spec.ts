@@ -701,6 +701,69 @@ describe("admin SettingsView payment visible method controls", () => {
     adminSettingsFetch.mockResolvedValue(undefined);
   });
 
+  it("saves video read overrides in bytes and lets each limit follow deployment settings", async () => {
+    let video = { mode: "inherit", max_concurrency: null, max_working_bytes: null };
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      codex_video_read: { ...video },
+      codex_video_read_defaults: { enabled: true, max_concurrency: 18, max_working_bytes: 256 * 1024 * 1024 },
+    });
+    updateSettings.mockImplementation(async (payload) => {
+      video = { ...video, ...payload.codex_video_read };
+      return { ...baseSettingsResponse, ...payload, codex_video_read: { ...video } };
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    const save = async () => {
+      await wrapper.get("form").trigger("submit.prevent");
+      await flushPromises();
+      return updateSettings.mock.calls.at(-1)?.[0];
+    };
+    const concurrency = wrapper.get("#codex-video-read-concurrency");
+    const memory = wrapper.get("#codex-video-read-memory");
+    expect((wrapper.get("#codex-video-read-inherit").element as HTMLInputElement).checked).toBe(true);
+    expect(concurrency.attributes("placeholder")).toBe("18");
+    expect(memory.attributes("placeholder")).toBe("256");
+    expect(await save()).not.toHaveProperty("codex_video_read");
+    await wrapper.get("#codex-video-read-enabled").setValue(true);
+    await concurrency.setValue("45");
+    await memory.setValue("768");
+    const enabled = await save();
+    expect(enabled.codex_video_read).toEqual({
+      mode: "enabled", max_concurrency: 45, max_working_bytes: 768 * 1024 * 1024,
+    });
+    expect(enabled).not.toHaveProperty("codex_video_read_defaults");
+    expect((memory.element as HTMLInputElement).value).toBe("768");
+    await wrapper.get("#codex-video-read-disabled").setValue(true);
+    await concurrency.setValue("");
+    expect((await save()).codex_video_read).toEqual({
+      mode: "disabled", max_concurrency: null,
+    });
+    expect((memory.element as HTMLInputElement).value).toBe("768");
+    await wrapper.get("#codex-video-read-inherit").setValue(true);
+    await memory.setValue("");
+    expect((await save()).codex_video_read).toEqual({
+      mode: "inherit", max_working_bytes: null,
+    });
+    expect(await save()).not.toHaveProperty("codex_video_read");
+    wrapper.unmount();
+  });
+
+  it("rejects invalid video concurrency and memory before saving", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    for (const [id, value] of [["concurrency", "0"], ["concurrency", "2.5"], ["memory", "-1"], ["memory", "0.5"]]) {
+      const input = wrapper.get(`#codex-video-read-${id}`);
+      await input.setValue(value);
+      await wrapper.get("form").trigger("submit.prevent");
+      await flushPromises();
+      expect(updateSettings).not.toHaveBeenCalled();
+      expect(showError).toHaveBeenCalledWith("admin.settings.codexVideoRead.invalidLimits");
+      await input.setValue("");
+    }
+    wrapper.unmount();
+  });
+
   it("defaults ticket harvesting to off and preserves a saved enabled value", async () => {
     for (const enabled of [undefined, true, false]) {
       const settings = { ...baseSettingsResponse };
