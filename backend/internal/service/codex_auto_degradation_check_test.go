@@ -238,6 +238,9 @@ func TestCodexAutoDegradationCheckSettingsDefaults(t *testing.T) {
 	require.Equal(t, 10, settings.IntervalMinutes)
 	require.Equal(t, 30, settings.BlockMinutes)
 	require.Equal(t, []string{"gpt-6.1-sol"}, settings.Models)
+	require.True(t, settings.PassiveEnabled, "passive dual-signal detection must be ON by default (zero upstream probe traffic)")
+	require.Equal(t, 3, settings.PassiveThreshold)
+	require.True(t, settings.PassiveBlockEnabled)
 
 	// parseSettings（GET 回显 / 保存合并）在 key 缺失时同样回填默认值。
 	parsed := settingsService.parseSettings(map[string]string{})
@@ -251,10 +254,13 @@ func TestCodexAutoDegradationCheckSettingsRoundTrip(t *testing.T) {
 	ctx := context.Background()
 
 	want := &CodexAutoDegradationCheckSettings{
-		Enabled:         true,
-		IntervalMinutes: 7,
-		BlockMinutes:    45,
-		Models:          []string{"gpt-6.1-sol"},
+		Enabled:             true,
+		IntervalMinutes:     7,
+		BlockMinutes:        45,
+		Models:              []string{"gpt-6.1-sol"},
+		PassiveEnabled:      true,
+		PassiveThreshold:    5,
+		PassiveBlockEnabled: false,
 	}
 	updates, err := settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: want})
 	require.NoError(t, err)
@@ -284,16 +290,29 @@ func TestCodexAutoDegradationCheckSettingsValidation(t *testing.T) {
 	ctx := context.Background()
 
 	valid := &CodexAutoDegradationCheckSettings{
-		Enabled:         true,
-		IntervalMinutes: 10,
-		BlockMinutes:    30,
-		Models:          []string{"gpt-6.1-sol"},
+		Enabled:             true,
+		IntervalMinutes:     10,
+		BlockMinutes:        30,
+		Models:              []string{"gpt-6.1-sol"},
+		PassiveEnabled:      true,
+		PassiveThreshold:    3,
+		PassiveBlockEnabled: true,
 	}
 	require.NoError(t, ValidateCodexAutoDegradationCheckSettings(valid))
 
+	badPassiveZero := *valid
+	badPassiveZero.PassiveThreshold = 0
+	_, err := settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: &badPassiveZero})
+	require.ErrorContains(t, err, "passive_threshold must be between 1 and 20")
+
+	badPassiveHigh := *valid
+	badPassiveHigh.PassiveThreshold = 21
+	_, err = settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: &badPassiveHigh})
+	require.ErrorContains(t, err, "passive_threshold must be between 1 and 20")
+
 	badInterval := *valid
 	badInterval.IntervalMinutes = 0
-	_, err := settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: &badInterval})
+	_, err = settingsService.buildSystemSettingsUpdates(ctx, &SystemSettings{CodexAutoDegradationCheck: &badInterval})
 	require.ErrorContains(t, err, "interval_minutes must be at least 1")
 
 	badBlock := *valid

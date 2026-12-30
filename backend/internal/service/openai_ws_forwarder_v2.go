@@ -997,6 +997,15 @@ readLoop:
 		clientDisconnected,
 	)
 
+	s.observeCodexPassiveDegradation(
+		ctx,
+		account,
+		mappedModel,
+		responseModelObserver,
+		nil,
+		CodexPassiveTransportWS,
+		RequestMapSpecifiedTopP(payload),
+	)
 	result := resultWithUsage()
 	result.ImageCount = imageCounter.Count()
 	result.ImageOutputSizes = imageCounter.Sizes()

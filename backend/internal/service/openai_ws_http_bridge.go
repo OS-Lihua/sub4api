@@ -966,6 +966,15 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				firstTokenMsValue,
 				clientDisconnected,
 			)
+			s.observeCodexPassiveDegradation(
+				ctx,
+				account,
+				mappedModel,
+				responseModelObserver,
+				resp.Header,
+				CodexPassiveTransportHTTP,
+				RequestBodySpecifiedTopP(body),
+			)
 			return resultWithUsage(), nil
 		}
 	}

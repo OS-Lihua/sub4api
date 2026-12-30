@@ -29,12 +29,15 @@ export interface PlatformQuotaLimits {
   monthly: number | null
 }
 
-/** 自动降智检测运行器配置（默认关闭；interval/block 单位为分钟） */
+/** 自动降智检测与实时被动降智检测配置（interval/block 单位为分钟） */
 export interface CodexAutoDegradationCheckSettings {
   enabled: boolean;
   interval_minutes: number;
   block_minutes: number;
   models: string[];
+  passive_enabled: boolean;
+  passive_threshold: number;
+  passive_block_enabled: boolean;
 }
 
 /** 全平台默认限额 map（key = PlatformType） */

@@ -899,7 +899,10 @@ func equalCodexAutoDegradationCheckSettings(before, after *service.CodexAutoDegr
 	}
 	if before.Enabled != after.Enabled ||
 		before.IntervalMinutes != after.IntervalMinutes ||
-		before.BlockMinutes != after.BlockMinutes {
+		before.BlockMinutes != after.BlockMinutes ||
+		before.PassiveEnabled != after.PassiveEnabled ||
+		before.PassiveThreshold != after.PassiveThreshold ||
+		before.PassiveBlockEnabled != after.PassiveBlockEnabled {
 		return false
 	}
 	return equalStringSlice(before.Models, after.Models)

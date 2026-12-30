@@ -76,6 +76,49 @@ describe('AccountStatusIndicator', () => {
     wrapper.unmount()
   })
 
+  it('shows passive degradation details when temp-unschedulable and amber signal badge before blocking', () => {
+    const blockedWrapper = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          platform: 'openai',
+          temp_unschedulable_until: '2099-01-01T00:00:00Z',
+          temp_unschedulable_reason: JSON.stringify({
+            source: 'passive_degradation_check',
+            model: 'gpt-6.3-astra',
+            consecutive_degraded: 3,
+            threshold: 3,
+            reason: 'safety_buffering_absent_and_top_p_098'
+          })
+        })
+      },
+      global: { stubs: { Icon: true } }
+    })
+    expect(blockedWrapper.text()).toContain('gpt-6.3-astra · 3/3 · safety_buffering_absent_and_top_p_098')
+    blockedWrapper.unmount()
+
+    const signalWrapper = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          platform: 'openai',
+          extra: {
+            codex_passive_degradation: {
+              status: 'degraded',
+              consecutive_degraded: 2,
+              threshold: 3,
+              model: 'gpt-6.3-astra',
+              transport: 'http',
+              detail: 'HTTP 响应缺少 x-codex-safety-buffering-enabled 且 top_p=0.98'
+            }
+          }
+        })
+      },
+      global: { stubs: { Icon: true } }
+    })
+    expect(signalWrapper.text()).toContain('admin.accounts.status.passiveDegradationSignal')
+    expect(signalWrapper.text()).toContain('gpt-6.3-astra · HTTP · 2/3')
+    signalWrapper.unmount()
+  })
+
   it.each([
     'legacy block',
     '{broken',

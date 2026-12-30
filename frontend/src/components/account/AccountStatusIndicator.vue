@@ -150,6 +150,33 @@
       </div>
     </div>
 
+    <!-- Passive Degradation Signal Indicator (not yet blocked) -->
+    <div v-if="!isTempUnschedulable && passiveDegradationSignal" class="group relative">
+      <span
+        class="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:bg-amber-900/30 dark:text-amber-400"
+      >
+        <Icon name="exclamationTriangle" size="xs" :stroke-width="2" />
+        {{
+          t('admin.accounts.status.passiveDegradationSignal', {
+            count: passiveDegradationSignal.consecutive,
+            threshold: passiveDegradationSignal.threshold
+          })
+        }}
+      </span>
+      <!-- Tooltip -->
+      <div
+        class="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 w-64 -translate-x-1/2 whitespace-normal rounded bg-gray-900 px-3 py-2 text-left text-xs leading-relaxed text-white opacity-0 transition-opacity group-hover:opacity-100 dark:bg-gray-700"
+      >
+        <div class="font-medium">{{ passiveDegradationSignal.headline }}</div>
+        <div v-if="passiveDegradationSignal.detail" class="mt-0.5 text-gray-300">
+          {{ passiveDegradationSignal.detail }}
+        </div>
+        <div
+          class="absolute left-1/2 top-full -translate-x-1/2 border-4 border-transparent border-t-gray-900 dark:border-t-gray-700"
+        ></div>
+      </div>
+    </div>
+
     <!-- Overload Indicator (529) -->
     <div v-if="isOverloaded" class="group relative">
       <span
@@ -304,6 +331,17 @@ const autoDegradationProbeResults = computed<string[]>(() => {
     if (!reason || typeof reason !== 'object' || Array.isArray(reason)) return []
 
     const payload = reason as Record<string, unknown>
+    if (payload.source === 'passive_degradation_check') {
+      const model = typeof payload.model === 'string' ? payload.model.trim() : ''
+      const count = typeof payload.consecutive_degraded === 'number' ? payload.consecutive_degraded : 0
+      const threshold = typeof payload.threshold === 'number' && payload.threshold > 0 ? payload.threshold : 3
+      const signalReason = typeof payload.reason === 'string' ? payload.reason.trim() : ''
+      const parts: string[] = []
+      if (model) parts.push(model)
+      if (count > 0) parts.push(`${count}/${threshold}`)
+      if (signalReason) parts.push(signalReason)
+      return parts.length > 0 ? [parts.join(' · ')] : []
+    }
     if (payload.source !== 'auto_degradation_check' || !Array.isArray(payload.probe_results)) return []
 
     return payload.probe_results.flatMap((entry: unknown) => {
@@ -316,6 +354,31 @@ const autoDegradationProbeResults = computed<string[]>(() => {
   } catch {
     return []
   }
+})
+
+type PassiveDegradationSignalView = {
+  consecutive: number
+  threshold: number
+  headline: string
+  detail: string
+}
+
+const passiveDegradationSignal = computed<PassiveDegradationSignalView | null>(() => {
+  const extra = props.account.extra as Record<string, unknown> | undefined
+  const raw = extra?.codex_passive_degradation
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const state = raw as Record<string, unknown>
+  if (state.status !== 'degraded') return null
+  const consecutive = typeof state.consecutive_degraded === 'number' ? state.consecutive_degraded : 0
+  if (consecutive <= 0) return null
+  const threshold = typeof state.threshold === 'number' && state.threshold > 0 ? state.threshold : 3
+  const model = typeof state.model === 'string' ? state.model.trim() : ''
+  const transport = typeof state.transport === 'string' ? state.transport.trim() : ''
+  const detail = typeof state.detail === 'string' ? state.detail.trim() : ''
+  const headline = [model, transport ? transport.toUpperCase() : '', `${consecutive}/${threshold}`]
+    .filter(Boolean)
+    .join(' · ')
+  return { consecutive, threshold, headline, detail }
 })
 
 // Computed: has error status
