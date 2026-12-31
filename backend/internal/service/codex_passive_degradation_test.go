@@ -568,3 +568,115 @@ func TestCodexPassiveDegradationTrackerNaturalExpiryAndCrossPodUnblockReset(t *t
 		require.False(t, tr.shouldBlock)
 	})
 }
+
+func TestCodexPassiveDegradationSignalExpirySelfHealingAndManualRecover(t *testing.T) {
+	baseTime := time.Date(2026, 12, 31, 4, 0, 0, 0, time.UTC)
+	now := baseTime
+
+	t.Run("idle warning streak expires after block_minutes instead of accumulating forever", func(t *testing.T) {
+		tracker := newCodexPassiveDegradationTracker()
+		tracker.now = func() time.Time { return now }
+
+		account := &Account{
+			ID:          201,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+		}
+		settings := *DefaultCodexAutoDegradationCheckSettings()
+		settings.PassiveBlockEnabled = false // observe-only mode (no block)
+		settings.BlockMinutes = 30
+
+		degObs := EvaluateCodexPassiveDegradation(
+			"gpt-6.3-astra",
+			"gpt-6.3-astra",
+			http.Header{"X-Request-Id": []string{"req_ttl_1"}},
+			CodexPassiveTransportHTTP,
+			float64Ptr(0.98),
+			false,
+		)
+		require.NotNil(t, degObs)
+
+		tr1 := tracker.record(account, degObs, settings)
+		require.Equal(t, 1, tr1.state.ConsecutiveDegraded)
+		require.NotNil(t, tr1.state.ExpiresAt)
+		require.Equal(t, baseTime.Add(30*time.Minute), *tr1.state.ExpiresAt)
+
+		now = baseTime.Add(5 * time.Minute)
+		tr2 := tracker.record(account, degObs, settings)
+		require.Equal(t, 2, tr2.state.ConsecutiveDegraded)
+
+		// 31 minutes without any new hit -> expired, resets to 1 on next hit instead of reaching 3+
+		now = now.Add(31 * time.Minute)
+		trAfterExpiry := tracker.record(account, degObs, settings)
+		require.Equal(t, 1, trAfterExpiry.state.ConsecutiveDegraded)
+	})
+
+	t.Run("inconclusive WS gpt-6-astra turn self-heals stale 208/3 DB streak", func(t *testing.T) {
+		staleAccount := Account{
+			ID:          208,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+			Extra: map[string]any{
+				CodexPassiveDegradationExtraKey: CodexPassiveDegradationState{
+					Status:              codexAutoDegradationStatusDegraded,
+					ConsecutiveDegraded: 208,
+					Threshold:           3,
+					ObservedAt:          baseTime.Add(-2 * time.Hour),
+					Model:               "gpt-6-astra",
+					Transport:           "ws",
+				},
+			},
+		}
+		repo := newCodexDegradationRepoStub(&staleAccount)
+		gw := &OpenAIGatewayService{accountRepo: repo}
+		gw.getCodexPassiveDegradationTracker().now = func() time.Time { return baseTime }
+
+		obs := &upstreamResponseModelObserver{}
+		obs.ObserveOpenAI([]byte(`{"type":"response.created","response":{"model":"gpt-6-astra","top_p":0.98}}`), "response.created")
+		gw.observeCodexPassiveDegradation(context.Background(), &staleAccount, "gpt-6-astra", obs, nil, CodexPassiveTransportWS, false)
+
+		require.Eventually(t, func() bool {
+			repo.mu.Lock()
+			defer repo.mu.Unlock()
+			st := decodeCodexPassiveDegradationState(repo.accounts[208].Extra)
+			return st != nil && st.Status == codexAutoDegradationStatusNormal && st.ConsecutiveDegraded == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("RecoverAccountAfterSuccessfulTest clears passive degradation extra even without TempUnschedulable", func(t *testing.T) {
+		acc := &Account{
+			ID:          209,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+			Extra: map[string]any{
+				CodexPassiveDegradationExtraKey: CodexPassiveDegradationState{
+					Status:              codexAutoDegradationStatusDegraded,
+					ConsecutiveDegraded: 208,
+					Threshold:           3,
+					ObservedAt:          baseTime,
+				},
+			},
+		}
+		repo := newCodexDegradationRepoStub(acc)
+		blocker := &runtimeBlockRecorder{}
+		rlSvc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		rlSvc.SetAccountRuntimeBlocker(blocker)
+
+		_, err := rlSvc.RecoverAccountAfterSuccessfulTest(context.Background(), 209)
+		require.NoError(t, err)
+
+		repo.mu.Lock()
+		st := decodeCodexPassiveDegradationState(repo.accounts[209].Extra)
+		repo.mu.Unlock()
+		require.NotNil(t, st)
+		require.Equal(t, "normal", st.Status)
+		require.Equal(t, 0, st.ConsecutiveDegraded)
+		require.Equal(t, []int64{209}, blocker.clearedIDs)
+	})
+}

@@ -2162,9 +2162,17 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 		}
 		result.ClearedRateLimit = true
 	}
-	if result.ClearedError || result.ClearedRateLimit {
+	clearedDegradationExtra := false
+	if HasRecoverableCodexDegradationExtra(account) {
+		if extraErr := ClearAccountCodexDegradationExtra(ctx, s.accountRepo, account, time.Now().UTC()); extraErr != nil {
+			slog.Warn("recover_account_state_clear_codex_degradation_extra_failed", "account_id", accountID, "error", extraErr)
+		} else {
+			clearedDegradationExtra = true
+		}
+	}
+	if result.ClearedError || result.ClearedRateLimit || clearedDegradationExtra {
 		s.ResetOpenAI403Counter(ctx, accountID)
-		if result.ClearedError && !result.ClearedRateLimit {
+		if (result.ClearedError || clearedDegradationExtra) && !result.ClearedRateLimit {
 			s.notifyAccountSchedulingBlockCleared(accountID)
 		}
 	}
