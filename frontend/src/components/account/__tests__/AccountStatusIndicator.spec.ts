@@ -351,4 +351,68 @@ describe('AccountStatusIndicator', () => {
     expect(wrapper.text()).toContain('gpt-6.3-astra → luna')
     expect(wrapper.text()).toContain('admin.accounts.status.degradationRecheckAt')
   })
+
+  it('被动降智信号到期后自动隐藏（支持 expires_at 与旧版 observed_at 30 分钟超时消退）', () => {
+    const expiredByExpiresAt = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          id: 10,
+          platform: 'openai',
+          extra: {
+            codex_passive_degradation: {
+              status: 'degraded',
+              consecutive_degraded: 208,
+              threshold: 3,
+              observed_at: new Date().toISOString(),
+              expires_at: new Date(Date.now() - 1000).toISOString()
+            }
+          }
+        })
+      },
+      global: { stubs: { Icon: true } }
+    })
+    expect(expiredByExpiresAt.text()).not.toContain('admin.accounts.status.passiveDegradationSignal')
+    expiredByExpiresAt.unmount()
+
+    const expiredLegacyRow = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          id: 11,
+          platform: 'openai',
+          extra: {
+            codex_passive_degradation: {
+              status: 'degraded',
+              consecutive_degraded: 208,
+              threshold: 3,
+              observed_at: new Date(Date.now() - 31 * 60 * 1000).toISOString()
+            }
+          }
+        })
+      },
+      global: { stubs: { Icon: true } }
+    })
+    expect(expiredLegacyRow.text()).not.toContain('admin.accounts.status.passiveDegradationSignal')
+    expiredLegacyRow.unmount()
+
+    const activeFreshRow = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          id: 12,
+          platform: 'openai',
+          extra: {
+            codex_passive_degradation: {
+              status: 'degraded',
+              consecutive_degraded: 2,
+              threshold: 3,
+              observed_at: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+              expires_at: new Date(Date.now() + 25 * 60 * 1000).toISOString()
+            }
+          }
+        })
+      },
+      global: { stubs: { Icon: true } }
+    })
+    expect(activeFreshRow.text()).toContain('admin.accounts.status.passiveDegradationSignal')
+    activeFreshRow.unmount()
+  })
 })

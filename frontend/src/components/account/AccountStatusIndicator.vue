@@ -206,6 +206,7 @@ import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import type { Account } from '@/types'
 import { formatCountdown, formatDateTime, formatDateTimeToMinute, formatCountdownWithSuffix, formatTime } from '@/utils/format'
+import { extractActivePassiveDegradationSignal } from '@/utils/codexDegradation'
 
 const { t } = useI18n()
 
@@ -369,30 +370,9 @@ const autoDegradationProbeResults = computed<string[]>(() => {
   })
 })
 
-type PassiveDegradationSignalView = {
-  consecutive: number
-  threshold: number
-  headline: string
-  detail: string
-}
-
-const passiveDegradationSignal = computed<PassiveDegradationSignalView | null>(() => {
+const passiveDegradationSignal = computed(() => {
   const extra = props.account.extra as Record<string, unknown> | undefined
-  const raw = extra?.codex_passive_degradation
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const state = raw as Record<string, unknown>
-  if (state.status !== 'degraded') return null
-  if (state.blocked_until) return null
-  const consecutive = typeof state.consecutive_degraded === 'number' ? state.consecutive_degraded : 0
-  if (consecutive <= 0) return null
-  const threshold = typeof state.threshold === 'number' && state.threshold > 0 ? state.threshold : 3
-  const model = typeof state.model === 'string' ? state.model.trim() : ''
-  const transport = typeof state.transport === 'string' ? state.transport.trim() : ''
-  const detail = typeof state.detail === 'string' ? state.detail.trim() : ''
-  const headline = [model, transport ? transport.toUpperCase() : '', `${consecutive}/${threshold}`]
-    .filter(Boolean)
-    .join(' · ')
-  return { consecutive, threshold, headline, detail }
+  return extractActivePassiveDegradationSignal(extra)
 })
 
 // Computed: has error status

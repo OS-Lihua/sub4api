@@ -68,6 +68,7 @@ import { computed, ref, watch, onUnmounted } from 'vue'
 import { useResizeObserver, useWindowSize } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@/components/icons'
+import { hasActivePassiveDegradationSignal } from '@/utils/codexDegradation'
 import type { Account } from '@/types'
 
 const props = defineProps<{ show: boolean; account: Account | null; anchorRect: DOMRect | null }>()
@@ -125,8 +126,18 @@ const isRateLimited = computed(() => {
 })
 const isOverloaded = computed(() => props.account?.overload_until && new Date(props.account.overload_until) > new Date())
 const isTempUnschedulable = computed(() => props.account?.temp_unschedulable_until && new Date(props.account.temp_unschedulable_until) > new Date())
+const hasPassiveDegradationWarning = computed(() => {
+  const extra = props.account?.extra as Record<string, unknown> | undefined
+  return hasActivePassiveDegradationSignal(extra)
+})
 const hasRecoverableState = computed(() => {
-  return props.account?.status === 'error' || Boolean(isRateLimited.value) || Boolean(isOverloaded.value) || Boolean(isTempUnschedulable.value)
+  return (
+    props.account?.status === 'error' ||
+    Boolean(isRateLimited.value) ||
+    Boolean(isOverloaded.value) ||
+    Boolean(isTempUnschedulable.value) ||
+    hasPassiveDegradationWarning.value
+  )
 })
 const isAntigravityOAuth = computed(() => props.account?.platform === 'antigravity' && props.account?.type === 'oauth')
 const isOpenAIOAuth = computed(() => props.account?.platform === 'openai' && props.account?.type === 'oauth')

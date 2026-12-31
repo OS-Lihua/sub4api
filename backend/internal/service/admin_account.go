@@ -1412,7 +1412,14 @@ func (s *adminServiceImpl) ClearAccountError(ctx context.Context, id int64) (*Ac
 		s.runtimeBlocker.ClearAccountSchedulingBlock(id)
 	}
 	s.invalidateOpenAIVideoOptInCache()
-	return s.accountRepo.GetByID(ctx, id)
+	updated, err := s.accountRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if HasRecoverableCodexDegradationExtra(updated) {
+		_ = ClearAccountCodexDegradationExtra(ctx, s.accountRepo, updated, time.Now().UTC())
+	}
+	return updated, nil
 }
 
 func (s *adminServiceImpl) SetAccountError(ctx context.Context, id int64, errorMsg string) error {

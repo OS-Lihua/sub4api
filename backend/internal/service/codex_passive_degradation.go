@@ -21,8 +21,9 @@ const (
 	// CodexPassiveDegradationReasonSource 是被动降智检测写入 temp_unschedulable_reason 的来源标记。
 	CodexPassiveDegradationReasonSource = "passive_degradation_check"
 
-	codexPassiveTopPEpsilon              = 0.001
+	codexPassiveTopPEpsilon               = 0.001
 	codexPassiveHealthyPersistMinInterval = 30 * time.Second
+	codexPassiveMinSignalTTL              = 5 * time.Minute
 )
 
 // CodexPassiveModelClass 表示被动降智检测对不同 Codex 模型族的敏感度分类。
@@ -77,6 +78,7 @@ type CodexPassiveDegradationState struct {
 	ConsecutiveDegraded        int        `json:"consecutive_degraded"`
 	Threshold                  int        `json:"threshold"`
 	ObservedAt                 time.Time  `json:"observed_at"`
+	ExpiresAt                  *time.Time `json:"expires_at,omitempty"`
 	BlockedUntil               *time.Time `json:"blocked_until,omitempty"`
 	Model                      string     `json:"model,omitempty"`
 	ResponseModel              string     `json:"response_model,omitempty"`
@@ -426,6 +428,85 @@ func IsCodexPassiveDegradationReason(rawReason string) bool {
 	return ok && payload.Source == CodexPassiveDegradationReasonSource
 }
 
+func codexPassiveSignalTTL(blockDuration time.Duration) time.Duration {
+	if blockDuration < codexPassiveMinSignalTTL {
+		return codexPassiveMinSignalTTL
+	}
+	return blockDuration
+}
+
+func isCodexPassiveSignalExpired(st *CodexPassiveDegradationState, now time.Time, fallbackTTL time.Duration) bool {
+	if st == nil || st.Status != codexAutoDegradationStatusDegraded {
+		return false
+	}
+	if st.ExpiresAt != nil && !st.ExpiresAt.IsZero() {
+		return !now.Before(*st.ExpiresAt)
+	}
+	if !st.ObservedAt.IsZero() {
+		return !now.Before(st.ObservedAt.Add(codexPassiveSignalTTL(fallbackTTL)))
+	}
+	return false
+}
+
+// HasRecoverableCodexDegradationExtra 判断账号 extra 中是否存在尚未清理的降智信号或降智状态。
+func HasRecoverableCodexDegradationExtra(account *Account) bool {
+	if account == nil || len(account.Extra) == 0 {
+		return false
+	}
+	if passive := decodeCodexPassiveDegradationState(account.Extra); passive != nil {
+		if passive.Status == codexAutoDegradationStatusDegraded || passive.ConsecutiveDegraded > 0 || passive.BlockedUntil != nil {
+			return true
+		}
+	}
+	if autoSt := decodeCodexAutoDegradationCheckState(account.Extra); autoSt != nil {
+		if autoSt.Status == codexAutoDegradationStatusDegraded || autoSt.CircuitOpen || autoSt.BlockedUntil != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// ClearAccountCodexDegradationExtra 在测试连接成功或管理员手动恢复账号状态时，
+// 同步清零 accounts.extra 中的被动降智连续计数与主动熔断标记。
+func ClearAccountCodexDegradationExtra(ctx context.Context, repo AccountRepository, account *Account, now time.Time) error {
+	if repo == nil || account == nil || account.ID <= 0 || len(account.Extra) == 0 {
+		return nil
+	}
+	nowUTC := now.UTC()
+	patch := make(map[string]any, 2)
+
+	if passive := decodeCodexPassiveDegradationState(account.Extra); passive != nil &&
+		(passive.Status == codexAutoDegradationStatusDegraded || passive.ConsecutiveDegraded > 0 || passive.BlockedUntil != nil) {
+		passive.Status = codexAutoDegradationStatusNormal
+		passive.ConsecutiveDegraded = 0
+		passive.ExpiresAt = nil
+		passive.BlockedUntil = nil
+		passive.ObservedAt = nowUTC
+		passive.Reason = "manual_recovered"
+		passive.Detail = ""
+		patch[CodexPassiveDegradationExtraKey] = passive
+	}
+	if autoSt := decodeCodexAutoDegradationCheckState(account.Extra); autoSt != nil &&
+		(autoSt.Status == codexAutoDegradationStatusDegraded || autoSt.CircuitOpen || autoSt.BlockedUntil != nil) {
+		autoSt.Status = codexAutoDegradationStatusNormal
+		autoSt.CircuitOpen = false
+		autoSt.BlockedUntil = nil
+		autoSt.RecoveredAt = &nowUTC
+		autoSt.Reason = "manual_recovered"
+		patch[CodexAutoDegradationCheckExtraKey] = autoSt
+	}
+	if len(patch) == 0 {
+		return nil
+	}
+	if err := repo.UpdateExtra(ctx, account.ID, patch); err != nil {
+		return err
+	}
+	for k, v := range patch {
+		account.Extra[k] = v
+	}
+	return nil
+}
+
 type codexPassiveAccountEntry struct {
 	state             CodexPassiveDegradationState
 	lastPersistedAt   time.Time
@@ -488,6 +569,7 @@ func (t *codexPassiveDegradationTracker) record(
 		blockMinutes = codexAutoDegradationCheckDefaultBlockMinutes
 	}
 	blockDuration := time.Duration(blockMinutes) * time.Minute
+	signalTTL := codexPassiveSignalTTL(blockDuration)
 
 	hasActivePersistedOwnBlock := account.TempUnschedulableUntil != nil &&
 		now.Before(*account.TempUnschedulableUntil) &&
@@ -499,10 +581,11 @@ func (t *codexPassiveDegradationTracker) record(
 		if persistedPassive != nil {
 			entry.state = *persistedPassive
 		}
-		// 若 DB 中的历史封锁已自然到期或已被管理员/探针解除，不得复活旧封锁窗口与旧连续计数。
-		if entry.state.BlockedUntil != nil && !hasActivePersistedOwnBlock {
+		// 若 DB 中的历史封锁或旧降智预警已自然到期，或已被管理员/探针解除，不得复活旧连续计数。
+		if !hasActivePersistedOwnBlock && (entry.state.BlockedUntil != nil || isCodexPassiveSignalExpired(&entry.state, now, signalTTL)) {
 			entry.state.Status = codexAutoDegradationStatusNormal
 			entry.state.ConsecutiveDegraded = 0
+			entry.state.ExpiresAt = nil
 			entry.state.BlockedUntil = nil
 		}
 		entry.sawPersistedBlock = hasActivePersistedOwnBlock
@@ -525,10 +608,16 @@ func (t *codexPassiveDegradationTracker) record(
 				// 同步清零内存中的历史连续计数与封锁时间戳，从 0 开始新一轮阈值计数。
 				entry.state.Status = codexAutoDegradationStatusNormal
 				entry.state.ConsecutiveDegraded = 0
+				entry.state.ExpiresAt = nil
 				entry.state.BlockedUntil = nil
 				entry.blockedAt = time.Time{}
 				entry.sawPersistedBlock = false
 			}
+		} else if isCodexPassiveSignalExpired(&entry.state, now, signalTTL) {
+			// 未封锁的降智预警若长时间无新降智信号，自动过期归零，防止跨小时/跨天慢速累加。
+			entry.state.Status = codexAutoDegradationStatusNormal
+			entry.state.ConsecutiveDegraded = 0
+			entry.state.ExpiresAt = nil
 		}
 	}
 
@@ -555,6 +644,8 @@ func (t *codexPassiveDegradationTracker) record(
 	if obs.Degraded {
 		entry.state.Status = codexAutoDegradationStatusDegraded
 		entry.state.ConsecutiveDegraded++
+		exp := now.Add(signalTTL)
+		entry.state.ExpiresAt = &exp
 		tr.shouldPersist = true
 		if canBlock && entry.state.ConsecutiveDegraded >= threshold {
 			if !hasActivePersistedOwnBlock && (entry.state.BlockedUntil == nil || !now.Before(*entry.state.BlockedUntil)) {
@@ -562,6 +653,10 @@ func (t *codexPassiveDegradationTracker) record(
 				until := recheckAt
 				if circuitLatchActive {
 					until = recheckAt.Add(codexDegradationCircuitLeaseGrace(blockDuration))
+				}
+				if until.After(exp) {
+					untilCopy := until
+					entry.state.ExpiresAt = &untilCopy
 				}
 				entry.state.BlockedUntil = &until
 				entry.blockedAt = now
@@ -576,6 +671,7 @@ func (t *codexPassiveDegradationTracker) record(
 	} else {
 		entry.state.Status = codexAutoDegradationStatusNormal
 		entry.state.ConsecutiveDegraded = 0
+		entry.state.ExpiresAt = nil
 		entry.state.BlockedUntil = nil
 		entry.blockedAt = time.Time{}
 		entry.sawPersistedBlock = false
@@ -665,6 +761,7 @@ func (s *OpenAIGatewayService) observeCodexPassiveDegradation(
 		requestSpecifiedTopP,
 	)
 	if obs == nil {
+		s.maybeCleanupStalePassiveDegradation(account, settings)
 		return
 	}
 
@@ -725,6 +822,80 @@ func (s *OpenAIGatewayService) observeCodexPassiveDegradation(
 			if err := s.accountRepo.UpdateExtra(updateCtx, accountID, extraPatch); err != nil {
 				logger.LegacyPrintf("service.codex_passive_degradation", "update_extra_failed: account_id=%d err=%v", accountID, err)
 			}
+		}
+	}()
+}
+
+// maybeCleanupStalePassiveDegradation 在当前轮次保守跳过（如 WS 下的 gpt-6-astra / *-sol）时，
+// 检查账号是否残留了已过期的历史降智预警或旧版 WS top_p=0.98 误记状态，若是则异步自愈清零。
+func (s *OpenAIGatewayService) maybeCleanupStalePassiveDegradation(
+	account *Account,
+	settings CodexAutoDegradationCheckSettings,
+) {
+	if s == nil || s.accountRepo == nil || account == nil || account.ID <= 0 {
+		return
+	}
+	persisted := decodeCodexPassiveDegradationState(account.Extra)
+	if persisted == nil || persisted.Status != codexAutoDegradationStatusDegraded {
+		return
+	}
+	tracker := s.getCodexPassiveDegradationTracker()
+	now := time.Now().UTC()
+	if tracker.now != nil {
+		now = tracker.now().UTC()
+	}
+	if account.TempUnschedulableUntil != nil &&
+		now.Before(*account.TempUnschedulableUntil) &&
+		IsCodexDegradationBlockReason(account.TempUnschedulableReason) {
+		return
+	}
+	blockMinutes := settings.BlockMinutes
+	if blockMinutes < 1 {
+		blockMinutes = codexAutoDegradationCheckDefaultBlockMinutes
+	}
+	signalTTL := codexPassiveSignalTTL(time.Duration(blockMinutes) * time.Minute)
+	legacyWSFalsePositive := strings.EqualFold(persisted.Transport, string(CodexPassiveTransportWS)) &&
+		ClassifyCodexPassiveModel(persisted.Model) == CodexPassiveModelSol
+	if !legacyWSFalsePositive && !isCodexPassiveSignalExpired(persisted, now, signalTTL) {
+		return
+	}
+
+	threshold := settings.PassiveThreshold
+	if threshold < codexAutoDegradationCheckMinPassiveThreshold {
+		threshold = codexAutoDegradationCheckDefaultPassiveThreshold
+	}
+	cleared := CodexPassiveDegradationState{
+		Status:              codexAutoDegradationStatusNormal,
+		ConsecutiveDegraded: 0,
+		Threshold:           threshold,
+		ObservedAt:          now,
+		Reason:              "signal_expired",
+	}
+
+	tracker.mu.Lock()
+	entry := tracker.entries[account.ID]
+	if entry != nil && !entry.lastPersistedAt.IsZero() && now.Sub(entry.lastPersistedAt) < codexPassiveHealthyPersistMinInterval {
+		tracker.mu.Unlock()
+		return
+	}
+	if entry == nil {
+		entry = &codexPassiveAccountEntry{}
+		tracker.entries[account.ID] = entry
+	}
+	entry.state = cleared
+	entry.lastPersistedAt = now
+	entry.blockedAt = time.Time{}
+	entry.sawPersistedBlock = false
+	tracker.mu.Unlock()
+
+	accountID := account.ID
+	go func() {
+		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, map[string]any{
+			CodexPassiveDegradationExtraKey: cleared,
+		}); err != nil {
+			logger.LegacyPrintf("service.codex_passive_degradation", "cleanup_stale_extra_failed: account_id=%d err=%v", accountID, err)
 		}
 	}()
 }
