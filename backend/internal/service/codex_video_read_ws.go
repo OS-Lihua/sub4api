@@ -63,7 +63,7 @@ func (w *videoWSInspection) release() {
 
 // The full, validated HTTP request remains available for replay. The only
 // input appended by openaivideo.Run after replaying model output is the tool
-// result followed by an optional user message containing newly sampled frames.
+// result followed by an optional user message containing new frames and audio.
 func (w *videoWSInspection) createPayload(body []byte) ([]byte, error) {
 	root := gjson.Parse(openAIWSPayloadStringView(body))
 	fields := make(map[string]any)

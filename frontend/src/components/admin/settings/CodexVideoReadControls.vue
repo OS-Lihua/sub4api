@@ -29,6 +29,22 @@
       </template>
       {{ model.mode === 'disabled' ? t('admin.settings.codexVideoRead.stopHint') : t('admin.settings.codexVideoRead.policyHint') }}
     </p>
+    <div>
+      <label for="codex-video-read-audio" class="inline-flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-white">
+        <input
+          id="codex-video-read-audio"
+          v-model="audioEnabled"
+          type="checkbox"
+          :disabled="model.mode === 'disabled'"
+          aria-describedby="video-read-audio-hint"
+          class="h-4 w-4 rounded accent-primary-600"
+        />
+        {{ t('admin.settings.codexVideoRead.audio') }}
+      </label>
+      <p id="video-read-audio-hint" class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+        {{ t('admin.settings.codexVideoRead.audioHint') }}
+      </p>
+    </div>
     <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
       <div>
         <label for="codex-video-read-concurrency" class="input-label">
@@ -85,6 +101,10 @@ const modes = [
   { value: 'disabled', label: 'admin.settings.codexVideoRead.disable' },
 ] as const
 
+const audioEnabled = computed({
+  get: () => model.value.audio_enabled ?? true,
+  set: (enabled: boolean) => { model.value.audio_enabled = enabled },
+})
 const concurrency = computed({
   get: () => model.value.max_concurrency ?? '',
   set: (n: number | '') => { model.value.max_concurrency = n === '' ? null : n },

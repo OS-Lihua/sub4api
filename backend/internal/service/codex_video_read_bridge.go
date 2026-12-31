@@ -618,6 +618,16 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
 
+	// Only direct OAuth inspections extract media. Use the mapped model's
+	// capabilities, not the public alias or the client's requested modalities.
+	audio := s.settingService.codexVideoReadOverrides(ctx).AudioEnabled
+	if audio == nil || *audio {
+		metadata, _ := account.GetUpstreamModelMetadata(upstreamModel)
+		if accountCodexModelSupportsAudioInput(account, upstreamModel, normalizeCodexInputModalities(metadata.InputModalities)) {
+			ctx = openaivideo.WithAudio(ctx)
+		}
+	}
+
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
 		return nil, err
@@ -767,7 +777,7 @@ func (s *OpenAIGatewayService) forwardOpenAICodexVideoRead(
 		upstreamReq.Header.Del(responsesLiteHeaderKey)
 		upstreamReq.Header.Del("X-Codex-Turn-State")
 
-		// Verify final outbound URL and identity before uploading or sending frames:
+		// Verify final outbound URL and identity before uploading or sending media:
 		// path suffixes, header overrides, or URL rewrites must never redirect media
 		// to another endpoint, account, or host.
 		if upstreamReq.URL == nil ||

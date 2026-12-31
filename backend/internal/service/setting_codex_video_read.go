@@ -22,7 +22,9 @@ const (
 // CodexVideoReadSettings is an admin override. Null limits follow deployment
 // settings independently, even after an administrator changes the mode.
 type CodexVideoReadSettings struct {
-	Mode            string `json:"mode"`
+	Mode string `json:"mode"`
+	// Nil lets existing deployments use audio on models that support it.
+	AudioEnabled    *bool  `json:"audio_enabled,omitempty"`
 	MaxConcurrency  *int   `json:"max_concurrency"`
 	MaxWorkingBytes *int64 `json:"max_working_bytes"`
 }

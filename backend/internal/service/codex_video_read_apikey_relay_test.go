@@ -166,7 +166,7 @@ func TestForwardOpenAIAPIKeyVideoReadRelayEndToEnd(t *testing.T) {
 							"instructions": "Inspect carefully.",
 							"service_tier": "default",
 							"output": [
-								{"type":"video_read_call","id":"vrc_1","call_id":"call_1","status":"completed","execution":"server","start_seconds":0,"end_seconds":2,"modalities":["frames"],"frames":{"fps":1}},
+								{"type":"video_read_call","id":"vrc_1","call_id":"call_1","status":"completed","execution":"server","start_seconds":0,"end_seconds":2,"modalities":["frames","audio"],"frames":{"fps":1}},
 								{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Relay inspected the video successfully."}]}
 							],
 							"usage": {
@@ -266,6 +266,7 @@ func TestForwardOpenAIAPIKeyVideoReadRelayEndToEnd(t *testing.T) {
 			require.Equal(t, tc.wantResponseModel, gjson.GetBytes(rec.Body.Bytes(), "model").String())
 			require.Equal(t, "Inspect carefully.", gjson.GetBytes(rec.Body.Bytes(), "instructions").String())
 			require.Greater(t, gjson.GetBytes(rec.Body.Bytes(), "created_at").Int(), int64(0))
+			require.JSONEq(t, `["frames","audio"]`, gjson.GetBytes(rec.Body.Bytes(), "output.0.modalities").Raw)
 			require.Equal(t, "Relay inspected the video successfully.", gjson.GetBytes(rec.Body.Bytes(), "output.1.content.0.text").String())
 
 			require.Equal(t, "req-relay-video-1", result.RequestID)

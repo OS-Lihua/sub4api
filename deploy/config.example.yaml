@@ -296,7 +296,16 @@ gateway:
   # Uploads and MCP stay on HTTP. A rejected oversized WS message falls back to
   # full-history HTTP on the same account for the rest of this inspection.
   # 直连 OAuth 的上下文池模式会在一次视频读取中复用同一条 WSv2 连接进行推理。
-  # 上传和 MCP 抽帧仍走 HTTP。若 WS 因消息过大拒绝请求，本次读取改用同账号 HTTP 发送完整上下文。
+  # 上传和 MCP 音视频读取仍走 HTTP。若 WS 因消息过大拒绝请求，本次读取改用同账号 HTTP 发送完整上下文。
+  #
+  # With the bridge enabled, direct OAuth reads include audio by default when
+  # the mapped model supports audio input (e.g. gpt-6.3-astra). No client changes
+  # are required. The admin audio toggle controls extraction only. The original
+  # MP4 is still uploaded. API key relays follow the upstream video service.
+  # 开启桥接后，直连 OAuth 会按映射后的模型能力自动读取音轨（如 gpt-6.3-astra），无需修改客户端。
+  # 后台取消「同时读取视频音轨」可只分析画面，原始 MP4 仍会上传。API Key 中继由上游决定。
+  # 读取结果见 video_read_call.modalities。无音轨或模型不支持音频时只返回 ["frames"]。
+  # 单次请求最多读取 4 个时间段，每段至多 12 帧，画面与音频的 data URL 合计上限为 16 MiB。
   #
   # Admin Settings > Gateway > Codex can override the deployment defaults without a restart.
   # Disable blocks all new hosted uploads and reads, including account and channel opt-ins.
@@ -315,10 +324,10 @@ gateway:
   # 后台的并发和内存可分别留空，留空的项沿用 YAML 或环境变量。
   # Per-instance limits shared by all hosted video_read requests, including account and channel opt-ins.
   # Each inspection holds one slot across all model and MCP turns. A full pool returns HTTP 503.
-  # 单实例内所有账号共享并发名额，包括通过账号或渠道开启的桥接。每次读取跨多轮推理和抽帧占一个名额，满额返回 503。
+  # 单实例内所有账号共享并发名额，包括通过账号或渠道开启的桥接。每次读取跨多轮推理和音视频提取占一个名额，满额返回 503。
   codex_video_read_max_concurrency: 32
-  # Shared working memory in bytes (512 MiB) for frames, replay and request/response buffers.
-  # 抽帧、上下文回放和请求响应缓冲区共享的处理内存预算（字节），与 128 MiB 的 MP4 暂存额度独立。
+  # Shared working memory in bytes (512 MiB) for frames, audio, replay and request/response buffers.
+  # 画面、音频、上下文回放和请求响应缓冲区共享的处理内存预算（字节），与 128 MiB 的 MP4 暂存额度独立。
   codex_video_read_max_working_bytes: 536870912
   # Optional: template file used to build the final top-level Codex `instructions`.
   # 可选：用于构建最终 Codex 顶层 `instructions` 的模板文件路径。

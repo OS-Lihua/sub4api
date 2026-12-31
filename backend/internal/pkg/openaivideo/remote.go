@@ -56,9 +56,9 @@ const (
 	workingReadChunkBytes    = 64 << 10
 	maxErrorBodyBytes        = 512
 
-	// DefaultMaxTurnFrameBytes is the total data-URL byte budget allowed for
-	// extracted video frames across all rounds of one video_read request.
-	DefaultMaxTurnFrameBytes = 16 << 20
+	// DefaultMaxTurnMediaBytes is the total data-URL byte budget allowed for
+	// frames and audio across all rounds of one video_read request.
+	DefaultMaxTurnMediaBytes = 16 << 20
 	// DefaultIdleReadTimeout bounds stalls between upstream stream chunks when
 	// no explicit timeout is configured by the caller.
 	DefaultIdleReadTimeout = 180 * time.Second
@@ -94,7 +94,7 @@ var (
 // HTTPDoFunc executes a single outbound HTTP request without following redirects.
 type HTTPDoFunc func(req *http.Request) (*http.Response, error)
 
-// Remote uploads video files and inspects sampled frames via the hosted video
+// Remote uploads video files and inspects frames and audio via the hosted video
 // understanding service associated with an OpenAI OAuth account.
 type Remote struct {
 	Do                     HTTPDoFunc
@@ -133,26 +133,26 @@ func withStageTimeout(ctx context.Context, d time.Duration) (context.Context, co
 	return context.WithTimeout(ctx, d)
 }
 
-type frameByteBudgetKey struct{}
+type mediaByteBudgetKey struct{}
 
-// WithFrameByteBudget attaches the remaining per-request frame byte budget to
+// WithMediaByteBudget attaches the remaining per-request media byte budget to
 // ctx so Remote.View enforces it while reading and decoding MCP payloads.
-func WithFrameByteBudget(ctx context.Context, remainingBytes int) context.Context {
-	return context.WithValue(ctx, frameByteBudgetKey{}, remainingBytes)
+func WithMediaByteBudget(ctx context.Context, remainingBytes int) context.Context {
+	return context.WithValue(ctx, mediaByteBudgetKey{}, remainingBytes)
 }
 
-func frameByteBudgetFromContext(ctx context.Context) int {
+func mediaByteBudgetFromContext(ctx context.Context) int {
 	if ctx != nil {
-		if v, ok := ctx.Value(frameByteBudgetKey{}).(int); ok {
+		if v, ok := ctx.Value(mediaByteBudgetKey{}).(int); ok {
 			if v <= 0 {
 				return 0
 			}
-			if v < DefaultMaxTurnFrameBytes {
+			if v < DefaultMaxTurnMediaBytes {
 				return v
 			}
 		}
 	}
-	return DefaultMaxTurnFrameBytes
+	return DefaultMaxTurnMediaBytes
 }
 
 // Upload stores data as an upstream file and returns its sediment:// reference.
@@ -222,89 +222,6 @@ func (r Remote) Upload(ctx context.Context, data []byte, model string) (string, 
 		return "", err
 	}
 	return fileURIPrefix + createResp.FileID, nil
-}
-
-// View returns up to 12 frames of ref between start and end as image data URLs, in order.
-// end <= 0 lets the server choose the window end; fps <= 0 uses the server default.
-func (r Remote) View(ctx context.Context, ref string, start, end, fps float64) ([]string, error) {
-	if err := r.checkReady(); err != nil {
-		return nil, err
-	}
-	if len(ref) > maxSourceRef || !strings.HasPrefix(ref, fileURIPrefix) || !validFileID(strings.TrimPrefix(ref, fileURIPrefix)) {
-		return nil, errors.New("openaivideo: source ref must be sediment://file_<id>")
-	}
-	if start < 0 || math.IsNaN(start) || math.IsInf(start, 0) || math.IsNaN(end) || math.IsInf(end, 0) {
-		return nil, errors.New("openaivideo: start and end must be finite and start must be >= 0")
-	}
-	if end > 0 && end <= start {
-		return nil, errors.New("openaivideo: end must be greater than start")
-	}
-	if fps > 60 || math.IsNaN(fps) {
-		return nil, errors.New("openaivideo: fps must be in (0, 60]")
-	}
-
-	args := ojson.NewDocString(`{}`)
-	if err := setAll(args, "source_ref", ref, "start", start); err != nil {
-		return nil, err
-	}
-	if end > 0 {
-		if err := args.Set("end", end); err != nil {
-			return nil, err
-		}
-	}
-	if fps > 0 {
-		if err := args.Set("fps", fps); err != nil {
-			return nil, err
-		}
-	}
-	if err := setAll(args, "resolution", viewResolution); err != nil {
-		return nil, err
-	}
-	if err := args.SetRaw("modalities", `["frames"]`); err != nil {
-		return nil, err
-	}
-
-	call := ojson.NewDocString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`)
-	if err := setAll(call,
-		"params.name", videoViewTool,
-		"params._meta._codex_apps.resource_uri", videoViewResourceURI,
-		"params._meta._codex_apps.contains_mcp_source", true,
-		"params._meta._codex_apps.call_id", "call_"+uuid.NewString(),
-	); err != nil {
-		return nil, err
-	}
-	if err := call.SetRawBytes("params.arguments", args.Bytes()); err != nil {
-		return nil, err
-	}
-
-	frameBudget := frameByteBudgetFromContext(ctx)
-	if frameBudget <= 0 {
-		return nil, NewFrameBudgetExceededError()
-	}
-
-	session := &mcpSession{
-		remote:         r,
-		toolReadLimit:  int64(frameBudget) + mcpEnvelopeOverheadBytes,
-		workingLease:   WorkingLeaseFromContext(ctx),
-		headerTimeout:  r.effectiveHeaderTimeout(),
-		idleReadTimout: r.effectiveIdleReadTimeout(),
-	}
-	if session.workingLease != nil {
-		defer session.workingLease.ClearReadBytes()
-	}
-	defer session.close(ctx)
-	if err := session.initialize(ctx); err != nil {
-		return nil, err
-	}
-	result, err := session.request(ctx, call.Bytes(), "1")
-	if err != nil {
-		return nil, err
-	}
-	frames, _, err := framesFromResult(result, frameBudget, session.workingLease)
-	if err != nil {
-		return nil, err
-	}
-	return frames, nil
 }
 
 func (r Remote) checkReady() error {
@@ -662,12 +579,12 @@ func (s *mcpSession) post(ctx context.Context, body []byte, id string) ([]byte, 
 	readLimit := int64(maxJSONResponseBytes)
 	var limitExceededErr error
 	var lease *WorkingLease
-	if id == "1" {
+	if id != "0" {
 		readLimit = s.toolReadLimit
 		if readLimit <= 0 || readLimit > maxMCPResponseBytes {
-			readLimit = DefaultMaxTurnFrameBytes + mcpEnvelopeOverheadBytes
+			readLimit = DefaultMaxTurnMediaBytes + mcpEnvelopeOverheadBytes
 		}
-		limitExceededErr = NewFrameBudgetExceededError()
+		limitExceededErr = NewMediaBudgetExceededError()
 		lease = s.workingLease
 	}
 	limitedBody := &limitedReader{
@@ -841,8 +758,8 @@ func readEventStream(body io.Reader, id string, maxTokenBytes int, lease *Workin
 		if _, ok := errors.AsType[MemoryLimitError](err); ok {
 			return err
 		}
-		if errors.Is(err, bufio.ErrTooLong) && id == "1" {
-			return NewFrameBudgetExceededError()
+		if errors.Is(err, bufio.ErrTooLong) && id != "0" {
+			return NewMediaBudgetExceededError()
 		}
 		return fmt.Errorf("openaivideo: read MCP event stream: %w", err)
 	}
@@ -950,91 +867,11 @@ func readEventStream(body io.Reader, id string, maxTokenBytes int, lease *Workin
 }
 
 func isResponseFor(message []byte, id string) bool {
-	parsed := ojson.ParseBytes(message)
+	parsed := ojson.NewDoc(message)
 	if parsed.Get("method").Exists() {
 		return false
 	}
 	return strings.TrimSpace(parsed.Get("id").Raw) == id && (parsed.Get("result").Exists() || parsed.Get("error").Exists())
-}
-
-func framesFromResult(result []byte, maxFrameBytes int, lease *WorkingLease) ([]string, int, error) {
-	if maxFrameBytes <= 0 {
-		maxFrameBytes = DefaultMaxTurnFrameBytes
-	}
-	if len(result) == 0 || !ojson.ValidBytes(result) {
-		return nil, 0, errors.New("openaivideo: decode video_view result: invalid JSON")
-	}
-	parsed := ojson.ParseBytes(result)
-	if !parsed.IsObject() {
-		return nil, 0, errors.New("openaivideo: decode video_view result: expected JSON object")
-	}
-	if isErrVal := parsed.Get("isError"); isErrVal.Exists() && isErrVal.Type != ojson.Null && !isErrVal.IsBool() {
-		return nil, 0, errors.New("openaivideo: decode video_view result: invalid isError")
-	}
-	isError := parsed.Get("isError").Bool()
-	content := parsed.Get("content")
-	if !content.IsArray() {
-		return nil, 0, errors.New("openaivideo: decode video_view result: missing content array")
-	}
-	var text string
-	frames := make([]string, 0, maxFrames)
-	totalBytes := 0
-	var reservedBytes int64
-	refundOnErr := func() {
-		if lease != nil && reservedBytes > 0 {
-			lease.ReleaseFrameBytes(reservedBytes)
-			reservedBytes = 0
-		}
-	}
-	for _, block := range content.Array() {
-		if !block.IsObject() {
-			refundOnErr()
-			return nil, 0, errors.New("openaivideo: decode video_view result: invalid content block")
-		}
-		switch block.Get("type").String() {
-		case "text":
-			if text == "" {
-				text = block.Get("text").String()
-			}
-		case "image":
-			if isError || len(frames) == maxFrames {
-				continue
-			}
-			mimeType := block.Get("mimeType").String()
-			if !validImageMIME(mimeType) {
-				refundOnErr()
-				return nil, 0, fmt.Errorf("openaivideo: video_view returned unsupported image type %q", truncate(mimeType))
-			}
-			dataStr := block.Get("data").String()
-			frameLen := len("data:") + len(mimeType) + len(";base64,") + len(dataStr)
-			if totalBytes+frameLen > maxFrameBytes {
-				refundOnErr()
-				return nil, 0, NewFrameBudgetExceededError()
-			}
-			if !validStdBase64(dataStr) {
-				refundOnErr()
-				return nil, 0, errors.New("openaivideo: video_view returned invalid base64 image data")
-			}
-			if lease != nil {
-				if errReserve := lease.AddFrameBytes(int64(frameLen)); errReserve != nil {
-					refundOnErr()
-					return nil, 0, errReserve
-				}
-				reservedBytes += int64(frameLen)
-			}
-			frames = append(frames, "data:"+mimeType+";base64,"+dataStr)
-			totalBytes += frameLen
-		}
-	}
-	if isError {
-		refundOnErr()
-		return nil, 0, fmt.Errorf("openaivideo: video_view failed: %s", truncate(text))
-	}
-	if len(frames) == 0 {
-		refundOnErr()
-		return nil, 0, fmt.Errorf("%w: %s", ErrNoVideoFrames, truncate(text))
-	}
-	return frames, totalBytes, nil
 }
 
 func videoFileName(data []byte) string {

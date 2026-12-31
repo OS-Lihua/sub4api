@@ -11839,6 +11839,9 @@ async function saveSettings() {
   const video = form.codex_video_read;
   const videoPatch: Partial<CodexVideoReadSettings> = {};
   if (video.mode !== savedVideoRead.mode) videoPatch.mode = video.mode;
+  if ((video.audio_enabled ?? true) !== (savedVideoRead.audio_enabled ?? true)) {
+    videoPatch.audio_enabled = video.audio_enabled ?? true;
+  }
   if (video.max_concurrency !== savedVideoRead.max_concurrency) {
     videoPatch.max_concurrency = video.max_concurrency;
   }

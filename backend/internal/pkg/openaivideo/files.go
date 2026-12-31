@@ -37,7 +37,7 @@ const (
 	// DefaultMaxOwnerFiles bounds one caller's stored plus in-flight uploads.
 	DefaultMaxOwnerFiles = 64
 	// DefaultMaxWorkingBytes bounds shared in-flight memory across concurrent
-	// video_read requests for MCP frame reads, decoded frame data URLs,
+	// video_read requests for MCP reads, decoded media data URLs,
 	// multi-turn replay documents, payload transformations, and SSE turn buffers.
 	DefaultMaxWorkingBytes = config.DefaultCodexVideoReadMaxWorkingBytes
 	// DefaultMaxActiveReads bounds the number of concurrent in-flight video_read
@@ -119,7 +119,7 @@ type Store struct {
 	owners         map[OwnerHash]*ownerUsage
 	users          map[[sha256.Size]byte]*ownerUsage
 	used           int64 // stored bytes plus in-flight reservations and leased removals
-	workingUsed    int64 // shared in-flight frame + replay + transform + response working bytes
+	workingUsed    int64 // shared in-flight media + replay + transform + response working bytes
 	activeReads    int   // active concurrent video_read working leases
 	pending        int   // in-flight upload reservations
 	retained       int   // unlinked files still held by active request leases
@@ -195,7 +195,7 @@ type workingLeaseKey struct{}
 
 // WorkingLease tracks shared working memory reserved by one in-flight
 // video_read request across all concurrently live buffers: MCP response read
-// buffers, decoded frame data URLs, mutable multi-turn replay document state,
+// buffers, decoded media data URLs, mutable multi-turn replay document state,
 // serialized turn/final payloads, outbound JSON transformation buffers, and
 // inbound inference SSE response buffers. Overlapping buffers are reserved
 // before allocation and released only after each buffer is no longer retained.
@@ -204,7 +204,7 @@ type WorkingLease struct {
 	mu              sync.Mutex
 	slotHeld        bool
 	readHeld        int64
-	framesHeld      int64
+	mediaHeld       int64
 	docHeld         int64
 	turnPayloadHeld int64
 	transformHeld   int64
@@ -324,9 +324,9 @@ func (l *WorkingLease) ClearReadBytes() {
 	}
 }
 
-// AddFrameBytes reserves delta bytes for decoded frame data-URL strings before
+// AddMediaBytes reserves delta bytes for decoded media data-URL strings before
 // allocating them (independent of any still-live MCP read buffer).
-func (l *WorkingLease) AddFrameBytes(delta int64) error {
+func (l *WorkingLease) AddMediaBytes(delta int64) error {
 	if l == nil || l.store == nil || delta <= 0 {
 		return nil
 	}
@@ -335,41 +335,41 @@ func (l *WorkingLease) AddFrameBytes(delta int64) error {
 	if !l.store.reserveWorking(delta) {
 		return NewMemoryLimitError()
 	}
-	l.framesHeld += delta
+	l.mediaHeld += delta
 	return nil
 }
 
-// ReleaseFrameBytes refunds delta bytes from a frame batch that failed before
+// ReleaseMediaBytes refunds delta bytes from a media batch that failed before
 // being retained on the turn.
-func (l *WorkingLease) ReleaseFrameBytes(delta int64) {
+func (l *WorkingLease) ReleaseMediaBytes(delta int64) {
 	if l == nil || l.store == nil || delta <= 0 {
 		return
 	}
 	l.mu.Lock()
-	refund := min(delta, l.framesHeld)
-	l.framesHeld -= refund
+	refund := min(delta, l.mediaHeld)
+	l.mediaHeld -= refund
 	l.mu.Unlock()
 	if refund > 0 {
 		l.store.releaseWorking(refund)
 	}
 }
 
-// EnsureFramesRetained ensures at least totalBytes are reserved for retained
-// frame slices (covering custom Viewer implementations in tests).
-func (l *WorkingLease) EnsureFramesRetained(totalBytes int64) error {
+// EnsureMediaRetained ensures at least totalBytes are reserved for retained
+// media slices (covering custom Viewer implementations in tests).
+func (l *WorkingLease) EnsureMediaRetained(totalBytes int64) error {
 	if l == nil || l.store == nil || totalBytes <= 0 {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	diff := totalBytes - l.framesHeld
+	diff := totalBytes - l.mediaHeld
 	if diff <= 0 {
 		return nil
 	}
 	if !l.store.reserveWorking(diff) {
 		return NewMemoryLimitError()
 	}
-	l.framesHeld = totalBytes
+	l.mediaHeld = totalBytes
 	return nil
 }
 
@@ -401,7 +401,7 @@ func (l *WorkingLease) SetDocBytes(n int64) error {
 }
 
 // AddDocBytes reserves additional bytes before appending replay items and
-// extracted frames into the live multi-turn JSON document.
+// extracted media into the live multi-turn JSON document.
 func (l *WorkingLease) AddDocBytes(delta int64) error {
 	if l == nil || l.store == nil || delta <= 0 {
 		return nil
@@ -503,11 +503,11 @@ func (l *WorkingLease) ReleaseAll() {
 		return
 	}
 	l.mu.Lock()
-	refund := l.readHeld + l.framesHeld + l.docHeld + l.turnPayloadHeld + l.transformHeld + l.inferRespHeld
+	refund := l.readHeld + l.mediaHeld + l.docHeld + l.turnPayloadHeld + l.transformHeld + l.inferRespHeld
 	releaseSlot := l.slotHeld
 	l.slotHeld = false
 	l.readHeld = 0
-	l.framesHeld = 0
+	l.mediaHeld = 0
 	l.docHeld = 0
 	l.turnPayloadHeld = 0
 	l.transformHeld = 0

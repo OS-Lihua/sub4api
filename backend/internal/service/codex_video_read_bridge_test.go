@@ -1655,7 +1655,7 @@ func TestCodexVideoReadBridgeRound3Regressions(t *testing.T) {
 			BodyBytes:          1024,
 			Kind:               InflightEstimateToken,
 			Turns:              openaivideo.MaxInferenceTurns,
-			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnFrameBytes,
+			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnMediaBytes,
 		})
 		require.True(t, ok)
 		require.Greater(t, videoEst, singleEst*5, "multi-turn + frame budget reservation must account for 5 turns and extracted frames")
@@ -1669,7 +1669,7 @@ func TestCodexVideoReadBridgeRound3Regressions(t *testing.T) {
 			BodyBytes:          1024,
 			Kind:               InflightEstimateToken,
 			Turns:              openaivideo.MaxInferenceTurns,
-			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnFrameBytes,
+			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnMediaBytes,
 		})
 		require.True(t, ok)
 		require.InDelta(t, videoEst, uncappedEst, 1e-9, "MaxInputTokens==0 must cap synthesized follow-up frame turns to default multi-turn input cap")
@@ -1680,7 +1680,7 @@ func TestCodexVideoReadBridgeRound3Regressions(t *testing.T) {
 			MaxTokens:          1 << 61,
 			Kind:               InflightEstimateToken,
 			Turns:              openaivideo.MaxInferenceTurns,
-			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnFrameBytes,
+			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnMediaBytes,
 		})
 		require.True(t, ok)
 		require.Greater(t, overflowEst, uncappedEst, "huge MaxTokens must saturate rather than overflowing turnBody negative")
@@ -2308,7 +2308,7 @@ func TestCodexVideoReadBridgeRound5Regressions(t *testing.T) {
 			BodyBytes:          1024,
 			Kind:               InflightEstimateToken,
 			Turns:              openaivideo.MaxInferenceTurns,
-			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnFrameBytes,
+			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnMediaBytes,
 		})
 		require.True(t, ok)
 		require.Greater(t, stdEst, 2.0, "small single-turn MaxInputTokens must not crush multi-turn 16 MiB frame budget")
@@ -2318,7 +2318,7 @@ func TestCodexVideoReadBridgeRound5Regressions(t *testing.T) {
 			BodyBytes:          1024,
 			Kind:               InflightEstimateToken,
 			Turns:              openaivideo.MaxInferenceTurns,
-			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnFrameBytes,
+			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnMediaBytes,
 			ServiceTier:        "priority",
 		})
 		require.True(t, ok)
@@ -2335,7 +2335,7 @@ func TestCodexVideoReadBridgeRound5Regressions(t *testing.T) {
 			BodyBytes:          1024,
 			Kind:               InflightEstimateToken,
 			Turns:              openaivideo.MaxInferenceTurns,
-			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnFrameBytes,
+			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnMediaBytes,
 		})
 		require.True(t, ok)
 		require.InDelta(t, prioEst, forcedFastEst, 1e-6, "group ForceOpenAIFast must reserve 2x priority tier")
@@ -2347,7 +2347,7 @@ func TestCodexVideoReadBridgeRound5Regressions(t *testing.T) {
 			BodyBytes:          400000, // 100,000 base input tokens + 200,000 frame budget > 272,000
 			Kind:               InflightEstimateToken,
 			Turns:              openaivideo.MaxInferenceTurns,
-			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnFrameBytes,
+			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnMediaBytes,
 		})
 		require.True(t, ok)
 		require.Greater(t, longCtxEst, forcedFastEst*2, "crossing 272k tokens on follow-up turns must trigger long-context reservation ladder")
@@ -2428,7 +2428,7 @@ func TestCodexVideoReadBridgeRound5Regressions(t *testing.T) {
 			BodyBytes:          1024,
 			Kind:               InflightEstimateToken,
 			Turns:              openaivideo.MaxInferenceTurns,
-			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnFrameBytes,
+			ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnMediaBytes,
 		}
 		offPeakCtx := context.WithValue(context.Background(), openAIPricingAtCtxKey{}, time.Date(2026, 8, 17, 8, 0, 0, 0, time.UTC))
 		peakCtx := context.WithValue(context.Background(), openAIPricingAtCtxKey{}, time.Date(2026, 8, 17, 11, 0, 0, 0, time.UTC))

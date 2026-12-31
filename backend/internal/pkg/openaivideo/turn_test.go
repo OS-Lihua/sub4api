@@ -29,12 +29,12 @@ func (v *fakeViewer) Upload(_ context.Context, b []byte, _ string) (string, erro
 	return "sediment://file_example", nil
 }
 
-func (v *fakeViewer) View(_ context.Context, ref string, s, e, f float64) ([]string, error) {
+func (v *fakeViewer) View(_ context.Context, ref string, s, e, f float64) (Window, error) {
 	v.views++
 	if ref != "sediment://file_example" || s != 0 || e != 6 || f != 2 {
-		return nil, errors.New("bad arguments")
+		return Window{}, errors.New("bad arguments")
 	}
-	return []string{"data:image/jpeg;base64,YQ=="}, v.err
+	return Window{Frames: []string{"data:image/jpeg;base64,YQ=="}}, v.err
 }
 
 func runVideoFixture(ctx context.Context, body []byte, v Viewer, infer func([]byte) ([]byte, error)) ([]byte, error) {
@@ -226,9 +226,9 @@ func (v *flexibleViewer) Upload(_ context.Context, _ []byte, _ string) (string, 
 	return "sediment://file_example", nil
 }
 
-func (v *flexibleViewer) View(_ context.Context, _ string, _, _, _ float64) ([]string, error) {
+func (v *flexibleViewer) View(_ context.Context, _ string, _, _, _ float64) (Window, error) {
 	v.views++
-	return []string{"data:image/jpeg;base64,YQ=="}, nil
+	return Window{Frames: []string{"data:image/jpeg;base64,YQ=="}}, nil
 }
 
 func TestUnicodeEscapedReferenceAndFloatWindowBoundary(t *testing.T) {
@@ -588,9 +588,10 @@ func (v *scriptedTurnViewer) Upload(_ context.Context, _ []byte, _ string) (stri
 	return "sediment://file_eov", nil
 }
 
-func (v *scriptedTurnViewer) View(_ context.Context, _ string, _, _, _ float64) ([]string, error) {
+func (v *scriptedTurnViewer) View(_ context.Context, _ string, _, _, _ float64) (Window, error) {
 	v.calls++
-	return v.fn(v.calls)
+	frames, err := v.fn(v.calls)
+	return Window{Frames: frames}, err
 }
 
 func TestRewriteReferenceFileIDAndFileNameContext(t *testing.T) {

@@ -774,8 +774,8 @@ func TestVideoReadDefaultConcurrentLimits(t *testing.T) {
 				return
 			}
 			leases[i] = lease
-			if err := lease.AddFrameBytes(16 << 20); err != nil {
-				t.Errorf("AddFrameBytes: %v", err)
+			if err := lease.AddMediaBytes(16 << 20); err != nil {
+				t.Errorf("AddMediaBytes: %v", err)
 			}
 		})
 	}
@@ -807,11 +807,11 @@ func TestSharedWorkingLeaseBoundsConcurrentFrameAndReplayMemory(t *testing.T) {
 		t.Fatalf("l1.AddReadBytes: %v", err)
 	}
 	// Overlapping frame allocation while read buffer (600) is still live: 600 + 500 > 1024 -> fails!
-	if err := l1.AddFrameBytes(500); err == nil {
-		t.Fatal("expected overlapping AddFrameBytes(500) with 600 readHeld to fail against 1024 maxWorking")
+	if err := l1.AddMediaBytes(500); err == nil {
+		t.Fatal("expected overlapping AddMediaBytes(500) with 600 readHeld to fail against 1024 maxWorking")
 	}
-	if err := l1.AddFrameBytes(400); err != nil {
-		t.Fatalf("l1.AddFrameBytes(400): %v", err)
+	if err := l1.AddMediaBytes(400); err != nil {
+		t.Fatalf("l1.AddMediaBytes(400): %v", err)
 	}
 	if got := s.WorkingUsed(); got != 1000 {
 		t.Fatalf("overlapping WorkingUsed = %d, want 1000", got)

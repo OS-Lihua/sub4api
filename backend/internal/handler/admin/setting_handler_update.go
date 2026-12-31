@@ -533,6 +533,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		if _, ok := fields["mode"]; !ok {
 			next.Mode = prev.Mode
 		}
+		if _, ok := fields["audio_enabled"]; !ok {
+			next.AudioEnabled = prev.AudioEnabled
+		}
 		if _, ok := fields["max_concurrency"]; !ok {
 			next.MaxConcurrency = prev.MaxConcurrency
 		}

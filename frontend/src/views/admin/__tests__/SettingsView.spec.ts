@@ -721,10 +721,15 @@ describe("admin SettingsView payment visible method controls", () => {
     };
     const concurrency = wrapper.get("#codex-video-read-concurrency");
     const memory = wrapper.get("#codex-video-read-memory");
+    const audio = wrapper.get("#codex-video-read-audio");
+    expect((audio.element as HTMLInputElement).checked).toBe(true);
     expect((wrapper.get("#codex-video-read-inherit").element as HTMLInputElement).checked).toBe(true);
     expect(concurrency.attributes("placeholder")).toBe("18");
     expect(memory.attributes("placeholder")).toBe("256");
     expect(await save()).not.toHaveProperty("codex_video_read");
+    await audio.setValue(false);
+    expect((await save()).codex_video_read).toEqual({ audio_enabled: false });
+    expect((audio.element as HTMLInputElement).checked).toBe(false);
     await wrapper.get("#codex-video-read-enabled").setValue(true);
     await concurrency.setValue("45");
     await memory.setValue("768");
@@ -735,6 +740,7 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(enabled).not.toHaveProperty("codex_video_read_defaults");
     expect((memory.element as HTMLInputElement).value).toBe("768");
     await wrapper.get("#codex-video-read-disabled").setValue(true);
+    expect((audio.element as HTMLInputElement).disabled).toBe(true);
     await concurrency.setValue("");
     expect((await save()).codex_video_read).toEqual({
       mode: "disabled", max_concurrency: null,
@@ -745,6 +751,9 @@ describe("admin SettingsView payment visible method controls", () => {
     expect((await save()).codex_video_read).toEqual({
       mode: "inherit", max_working_bytes: null,
     });
+    expect((audio.element as HTMLInputElement).checked).toBe(false);
+    await audio.setValue(true);
+    expect((await save()).codex_video_read).toEqual({ audio_enabled: true });
     expect(await save()).not.toHaveProperty("codex_video_read");
     wrapper.unmount();
   });

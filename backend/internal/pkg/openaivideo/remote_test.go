@@ -358,7 +358,8 @@ func TestViewStreamableHTTPWithSSEAndValidation(t *testing.T) {
 		return response(http.StatusOK, "text/event-stream", sse)
 	})
 
-	frames, err := newRemote(transport).View(context.Background(), "sediment://file_abc", 1.5, 9, 2)
+	window, err := newRemote(transport).View(context.Background(), "sediment://file_abc", 1.5, 9, 2)
+	frames := window.Frames
 	if err != nil {
 		t.Fatalf("View() error = %v", err)
 	}
@@ -501,7 +502,7 @@ func TestViewEnforcesRemainingFrameBudgetDuringReadAndDecodeAndIdleTimeout(t *te
 				Body:       pr,
 			}
 		})}
-		ctx := WithFrameByteBudget(t.Context(), 64<<10)
+		ctx := WithMediaByteBudget(t.Context(), 64<<10)
 		_, err := newRemote(tr).View(ctx, "sediment://file_abc", 0, 1, 1)
 		if _, ok := errors.AsType[TurnError](err); !ok {
 			t.Fatalf("View() error = %#v, want TurnError", err)
@@ -519,7 +520,7 @@ func TestViewEnforcesRemainingFrameBudgetDuringReadAndDecodeAndIdleTimeout(t *te
 		tr := &fakeTransport{handle: mcpHandler(t, func() *http.Response {
 			return response(http.StatusOK, "application/json", body)
 		})}
-		ctx := WithFrameByteBudget(t.Context(), 64)
+		ctx := WithMediaByteBudget(t.Context(), 64)
 		_, err := newRemote(tr).View(ctx, "sediment://file_abc", 0, 1, 1)
 		if _, ok := errors.AsType[TurnError](err); !ok {
 			t.Fatalf("View() error = %#v, want TurnError", err)
@@ -675,7 +676,7 @@ func TestViewEnforcesRemainingFrameBudgetDuringReadAndDecodeAndIdleTimeout(t *te
 		})}
 		store := NewStore()
 		// 96 KiB fits either the 64 KiB MCP read chunk OR the ~64 KiB decoded frame alone,
-		// but NOT both overlapping buffers (~128 KiB) while framesFromResult runs.
+		// but NOT both overlapping buffers (~128 KiB) while appendPage runs.
 		store.maxWorking = 96 << 10
 		lease := store.NewWorkingLease()
 		defer lease.ReleaseAll()
@@ -689,9 +690,10 @@ func TestViewEnforcesRemainingFrameBudgetDuringReadAndDecodeAndIdleTimeout(t *te
 			t.Fatalf("WorkingUsed after failed View = %d, want 0", got)
 		}
 
-		// With 256 KiB budget, View succeeds and releases readHeld while keeping framesHeld.
+		// With 256 KiB budget, View succeeds and releases readHeld while keeping mediaHeld.
 		store.maxWorking = 256 << 10
-		frames, err := newRemote(tr).View(ctx, "sediment://file_abc", 0, 1, 1)
+		window, err := newRemote(tr).View(ctx, "sediment://file_abc", 0, 1, 1)
+		frames := window.Frames
 		if err != nil || len(frames) != 1 {
 			t.Fatalf("View() with 256 KiB budget: err=%v len=%d", err, len(frames))
 		}
@@ -723,7 +725,8 @@ func TestViewEnforcesRemainingFrameBudgetDuringReadAndDecodeAndIdleTimeout(t *te
 		}
 
 		store.maxWorking = 256 << 10
-		frames, err := newRemote(tr).View(ctx, "sediment://file_abc", 0, 1, 1)
+		window, err := newRemote(tr).View(ctx, "sediment://file_abc", 0, 1, 1)
+		frames := window.Frames
 		if err != nil || len(frames) != 1 {
 			t.Fatalf("SSE View() err=%v len=%d", err, len(frames))
 		}
@@ -794,13 +797,16 @@ func TestViewEnforcesRemainingFrameBudgetDuringReadAndDecodeAndIdleTimeout(t *te
 			`{"isError":"yes","content":[]}`,
 			`{"content":["bad"]}`,
 		} {
-			_, _, errDecode := framesFromResult([]byte(badResult), 0, nil)
+			_, errDecode := new(Window).appendPage([]byte(badResult), false, DefaultMaxTurnMediaBytes, nil)
 			if errDecode == nil || errors.Is(errDecode, ErrNoVideoFrames) {
-				t.Fatalf("framesFromResult(%s) = %v, want non-ErrNoVideoFrames decode error", badResult, errDecode)
+				t.Fatalf("appendPage(%s) = %v, want non-ErrNoVideoFrames decode error", badResult, errDecode)
 			}
 		}
-		if _, _, errEmpty := framesFromResult([]byte(`{"content":[]}`), 0, nil); !errors.Is(errEmpty, ErrNoVideoFrames) {
-			t.Fatalf("framesFromResult(empty content array) = %v, want ErrNoVideoFrames", errEmpty)
+		empty := &fakeTransport{handle: mcpHandler(t, func() *http.Response {
+			return response(http.StatusOK, "application/json", `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`)
+		})}
+		if _, errEmpty := newRemote(empty).View(ctx, "sediment://file_abc", 0, 1, 1); !errors.Is(errEmpty, ErrNoVideoFrames) {
+			t.Fatalf("View(empty content array) = %v, want ErrNoVideoFrames", errEmpty)
 		}
 	})
 }

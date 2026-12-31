@@ -84,7 +84,7 @@ func TestCodexVideoReadConcurrentLimitUpdates(t *testing.T) {
 			for range 128 {
 				lease, err := gateway.AcquireVideoReadLease(ctx)
 				if err == nil {
-					_ = lease.AddFrameBytes(1 << 20)
+					_ = lease.AddMediaBytes(1 << 20)
 					lease.ReleaseAll()
 				}
 			}
@@ -102,6 +102,6 @@ func TestCodexVideoReadConcurrentLimitUpdates(t *testing.T) {
 	lease, err := gateway.AcquireVideoReadLease(ctx)
 	require.NoError(t, err)
 	defer lease.ReleaseAll()
-	require.NoError(t, lease.AddFrameBytes(512<<20))
-	require.Error(t, lease.AddFrameBytes(1))
+	require.NoError(t, lease.AddMediaBytes(512<<20))
+	require.Error(t, lease.AddMediaBytes(1))
 }
