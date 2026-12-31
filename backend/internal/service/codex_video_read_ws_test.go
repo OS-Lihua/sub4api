@@ -81,7 +81,11 @@ func newVideoWSFixture(t *testing.T, events ...string) *videoWSFixture {
 				return reply(202, "")
 			case "tools/call":
 				f.views++
-				return reply(200, `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"image","mimeType":"image/png","data":"`+testVideoFrameBase64+`"}]}}`)
+				media := `{"type":"image","mimeType":"image/png","data":"` + testVideoFrameBase64 + `"}`
+				if gjson.GetBytes(body, `params.arguments.modalities.#(=="audio")`).Exists() {
+					media += `,{"type":"audio","mimeType":"audio/wav","data":"UklGRg=="}`
+				}
+				return reply(200, `{"jsonrpc":"2.0","id":1,"result":{"content":[`+media+`]}}`)
 			}
 		case chatgptCodexURL:
 			f.httpTurns = append(f.httpTurns, body)
@@ -197,6 +201,35 @@ func TestCodexVideoReadWSFallback(t *testing.T) {
 			require.Contains(t, string(f.httpTurns[0]), "inspect")
 			require.True(t, f.dialer.conn.closed)
 		})
+	}
+}
+
+func TestCodexVideoReadWSAudioContinuationAndHTTPReplay(t *testing.T) {
+	second := strings.NewReplacer("resp_one", "resp_two", "call_1", "call_2", "fc_1", "fc_2").Replace(videoWSCall)
+	f := newVideoWSFixture(t, videoWSCall, second, `{"type":"error","error":{"code":"websocket_message_too_large"}}`)
+	f.account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{
+		Models: map[string]UpstreamModelMetadata{"gpt-5.4": {InputModalities: []string{"text", "image", "audio"}}},
+	})
+	f.httpEvents = []string{videoWSFinal}
+	res, rec, err := f.run(t, t.Context())
+	require.NoError(t, err, rec.Body.String())
+	require.False(t, res.OpenAIWSMode)
+	require.Equal(t, 1, f.uploads)
+	require.Equal(t, 2, f.views)
+	require.Len(t, f.dialer.conn.writes, 3)
+	for _, write := range f.dialer.conn.writes[1:] {
+		raw, err := json.Marshal(write["input"])
+		require.NoError(t, err)
+		require.Equal(t, 1, bytes.Count(raw, []byte("data:audio/wav;base64,UklGRg==")))
+		require.Equal(t, "input_audio", gjson.GetBytes(raw, "1.content.1.type").String())
+	}
+	require.Len(t, f.httpTurns, 1)
+	require.Equal(t, 2, bytes.Count(f.httpTurns[0], []byte("data:audio/wav;base64,UklGRg==")))
+	require.NotContains(t, rec.Body.String(), "base64")
+	reads := gjson.GetBytes(rec.Body.Bytes(), `output.#(type=="video_read_call")#`).Array()
+	require.Len(t, reads, 2)
+	for _, read := range reads {
+		require.JSONEq(t, `["frames","audio"]`, read.Get("modalities").Raw)
 	}
 }
 

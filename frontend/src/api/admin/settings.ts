@@ -33,6 +33,7 @@ export type CodexDegradationProbeMode = "lightweight" | "audio" | "dubias";
 
 export interface CodexVideoReadSettings {
   mode: "inherit" | "enabled" | "disabled";
+  audio_enabled?: boolean | null;
   max_concurrency: number | null;
   max_working_bytes: number | null;
 }

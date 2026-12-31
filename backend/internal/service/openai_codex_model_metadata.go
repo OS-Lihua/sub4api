@@ -245,8 +245,11 @@ func accountCodexModelSupportsAudioInput(account *Account, modelID string, modal
 	if shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 		return false
 	}
-	if len(modalities) > 0 && stringSliceContains(modalities, "audio") {
-		return true
+	// Use the account's explicit capabilities for both the model catalog and
+	// video_read. Guessing audio support for an image-only model (e.g. 6.2 Sol)
+	// can cause a 400 after the video has already been uploaded.
+	if len(modalities) > 0 {
+		return stringSliceContains(modalities, "audio")
 	}
 	canonical := canonicalizeOpenAIModelAliasSpelling(modelID)
 	if canonical == "gpt-6.3-astra" || strings.HasPrefix(canonical, "gpt-6.3-astra-") {
@@ -259,10 +262,7 @@ func accountCodexModelSupportsAudioInput(account *Account, modelID string, modal
 		}
 		return account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(baseURL)
 	}
-	if len(modalities) > 0 {
-		return false
-	}
-	return account.IsOpenAIOAuthLike() && (canonical == "gpt-6.2-sol" || strings.HasPrefix(canonical, "gpt-6.2-sol-"))
+	return false
 }
 
 func codexExplicitModelTargetsConflict(accounts []Account, modelID string) bool {

@@ -83,17 +83,17 @@ func (TurnError) IsRequestStop() bool   { return true }
 var ErrIdleTimeout = errors.New("openaivideo: upstream stream idle timeout")
 
 // ErrNoVideoFrames reports that an upstream video_view call completed without
-// error (`isError: false`) but returned zero image frames (for example, when a
+// error (`isError: false`) but returned no frames or audio (for example, when a
 // follow-up window probes past the end of the clip).
 var ErrNoVideoFrames = errors.New("openaivideo: video_view returned no frames")
 
-// NewFrameBudgetExceededError returns the request-scoped TurnError reported
-// when sampled video frames exceed the per-request frame memory budget.
-func NewFrameBudgetExceededError() TurnError {
-	return TurnError{reason: "video frame budget exceeded"}
+// NewMediaBudgetExceededError returns the request-scoped TurnError reported
+// when sampled video frames and audio exceed the per-request media memory budget.
+func NewMediaBudgetExceededError() TurnError {
+	return TurnError{reason: "video media budget exceeded"}
 }
 
-// MemoryLimitError reports that concurrent video frame extraction and replay
+// MemoryLimitError reports that concurrent video media extraction and replay
 // payloads exceeded the shared in-flight working memory budget.
 type MemoryLimitError struct {
 	reason string
@@ -154,7 +154,7 @@ func IsAccountNeutralError(err error) bool {
 	return false
 }
 
-// VideoFailure normalizes errors returned from upload, frame inspection, or
+// VideoFailure normalizes errors returned from upload, media inspection, or
 // inference turns while preserving context cancellation and typed boundaries.
 func VideoFailure(ctx context.Context, err error) error {
 	if ctx != nil && ctx.Err() != nil {

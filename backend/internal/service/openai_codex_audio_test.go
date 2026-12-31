@@ -35,6 +35,15 @@ func TestNormalizeCodexInputModalitiesPreservesAudio(t *testing.T) {
 	)
 }
 
+func TestCodexAudioInputUsesAccountCapabilities(t *testing.T) {
+	t.Parallel()
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	require.True(t, accountCodexModelSupportsAudioInput(account, "gpt-6.3-astra", nil))
+	require.False(t, accountCodexModelSupportsAudioInput(account, "gpt-6.3-astra", []string{"text", "image"}))
+	require.False(t, accountCodexModelSupportsAudioInput(account, "gpt-6.2-sol", nil))
+	require.True(t, accountCodexModelSupportsAudioInput(account, "gpt-6.2-sol", []string{"text", "image", "audio"}))
+}
+
 func TestCodexModelsManifestPreservesAudioModality(t *testing.T) {
 	t.Parallel()
 

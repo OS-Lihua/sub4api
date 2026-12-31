@@ -42,6 +42,13 @@ func TestSettingHandlerCodexVideoRead(t *testing.T) {
 	require.JSONEq(t, defaults, initial.Get("codex_video_read_defaults").Raw)
 	require.JSONEq(t, inherit, initial.Get("codex_video_read").Raw)
 
+	audioOff := request(`{"codex_video_read":{"audio_enabled":false}}`, http.StatusOK)
+	require.Equal(t, gjson.False, audioOff.Get("codex_video_read.audio_enabled").Type)
+	partial := request(`{"codex_video_read":{"mode":"enabled"}}`, http.StatusOK)
+	require.Equal(t, "false", partial.Get("codex_video_read.audio_enabled").Raw)
+	require.Equal(t, "true", request(`{"codex_video_read":{"audio_enabled":true}}`, http.StatusOK).Get("codex_video_read.audio_enabled").Raw)
+	require.JSONEq(t, inherit, request(`{"codex_video_read":{"mode":"inherit","audio_enabled":null}}`, http.StatusOK).Get("codex_video_read").Raw)
+
 	request(`{"codex_video_read":{"max_concurrency":7,"max_working_bytes":104857600}}`, http.StatusOK)
 	stopped := request(`{"codex_video_read":{"mode":"disabled"}}`, http.StatusOK)
 	require.JSONEq(t, `{"mode":"disabled","max_concurrency":7,"max_working_bytes":104857600}`, stopped.Get("codex_video_read").Raw)
@@ -64,6 +71,7 @@ func TestSettingHandlerCodexVideoRead(t *testing.T) {
 
 	for _, raw := range []string{
 		`{"mode":"unknown"}`,
+		`{"audio_enabled":"true"}`,
 		`{"mode":"enabled","max_concurrency":0}`,
 		`{"mode":"disabled","max_concurrency":1.5}`,
 		`{"mode":"inherit","max_working_bytes":-1}`,

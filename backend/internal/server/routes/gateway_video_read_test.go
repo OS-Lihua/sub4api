@@ -944,7 +944,7 @@ func TestGatewayVideoReadConfiguredLimits(t *testing.T) {
 	inspect(http.StatusServiceUnavailable)
 	require.Empty(t, h.upstream.snapshot())
 	save(service.CodexVideoReadSettings{Mode: "inherit"})
-	require.NoError(t, first.AddFrameBytes(1<<20))
+	require.NoError(t, first.AddMediaBytes(1<<20))
 	inspect(http.StatusServiceUnavailable)
 	require.Empty(t, h.upstream.snapshot())
 	require.Equal(t, 1, store.ActiveReads())
@@ -976,6 +976,70 @@ func TestGatewayVideoReadConfiguredLimits(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer sk-video-alice")
 	h.router.ServeHTTP(del, req)
 	require.Equal(t, http.StatusOK, del.Code)
+}
+
+func TestGatewayVideoReadAudioPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, client, upstream, policy string
+		audio                          bool
+	}{
+		{"mapped to audio model", "gpt-5.4", "gpt-6.3-astra", "", true},
+		{"mapped to image model", "gpt-6.3-astra", "gpt-5.4", `{"audio_enabled":true}`, false},
+		{"no audio inferred for sol", "gpt-6.2-sol", "gpt-6.2-sol", "", false},
+		{"admin disabled audio", "gpt-6.3-astra", "gpt-6.3-astra", `{"audio_enabled":false}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acc := newOAuthVideoTestAccount(101, 1, map[string]any{tc.client: tc.upstream})
+			repo := &videoRouteSettingRepo{values: map[string]string{service.SettingKeyCodexVideoRead: tc.policy}}
+			settings := service.NewSettingService(repo, &config.Config{})
+			h := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{acc}, videoRouteOptions{settings: settings})
+			want := `["frames"]`
+			if tc.audio {
+				want = `["frames","audio"]`
+			}
+			// Return audio even if not requested. A frames-only inspection must discard it.
+			h.upstream.customReply = func(_ int64, req *http.Request, body []byte) *http.Response {
+				if req.URL.Path != "/backend-api/ps/mcp" || gjson.GetBytes(body, "method").String() != "tools/call" {
+					return nil
+				}
+				require.JSONEq(t, want, gjson.GetBytes(body, "params.arguments.modalities").Raw)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"content":[
+						{"type":"image","mimeType":"image/png","data":"` + routeVideoFrameBase64 + `"},
+						{"type":"audio","mimeType":"audio/wav","data":"UklGRg=="}
+					]}}`)),
+				}
+			}
+			upload := httptest.NewRecorder()
+			h.router.ServeHTTP(upload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
+			require.Equal(t, http.StatusOK, upload.Code)
+			id := gjson.GetBytes(upload.Body.Bytes(), "id").String()
+			body := fmt.Sprintf(`{"model":%q,"tools":[{"type":"video_read","execution":"server"}],
+				"input":[{"role":"user","content":[{"type":"input_text","text":"Verify frames."},
+				{"type":"input_video_reference","execution":"server","file_id":%q}]}]}`, tc.client, id)
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer sk-video-alice")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.JSONEq(t, want, gjson.GetBytes(rec.Body.Bytes(), "output.0.modalities").Raw)
+			require.NotContains(t, rec.Body.String(), "base64")
+			turns := 0
+			for _, call := range h.upstream.snapshot() {
+				if !strings.HasSuffix(call.url, "/codex/responses") {
+					continue
+				}
+				turns++
+				require.Equal(t, tc.upstream, gjson.GetBytes(call.body, "model").String())
+				require.Equal(t, tc.audio && turns == 2, bytes.Contains(call.body, []byte("data:audio/wav;base64,UklGRg==")))
+			}
+			require.Equal(t, 2, turns)
+			require.Zero(t, h.openAIGateway.VideoStore().WorkingUsed())
+		})
+	}
 }
 
 func TestGatewayVideoReadEndToEndLifecycleOwnershipAndMixedPool(t *testing.T) {
