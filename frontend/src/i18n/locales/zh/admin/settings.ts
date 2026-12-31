@@ -598,7 +598,7 @@ export default {
         codexRecoveryVerifyQuestion: '恢复时加测推理题双确认',
         codexRecoveryVerifyQuestionDesc: '对齐 vm2api 恢复双测：熔断账号自动重启前须同轮通过双信号与糖果组合推理题（答案 21），防止假恢复。',
         codexPassiveDegradationEnabled: '实时被动降智检测（双信号）',
-        codexPassiveDegradationEnabledDesc: '默认开启，零额外上游流量。实时观测 Codex 前沿模型（*-astra / *-sol）真实请求的上游响应头 x-codex-safety-buffering-enabled 与响应 top_p（astra 降智到 luna 时返回 0.98）；WebSocket 轮次对 *-astra 单独依据 top_p 判定，自动排除 luna/生图/mini 等模型。',
+        codexPassiveDegradationEnabledDesc: '默认开启，零额外上游流量。实时观测 Codex 前沿模型（*-astra / *-sol）真实请求的上游响应头 x-codex-safety-buffering-enabled 与响应 top_p（gpt-6.2/6.3-astra 降智到 luna 时返回 0.98）；WebSocket 轮次仅对原生 top_p=1.0 的 gpt-6.2/6.3-astra 依据 top_p 判定，自动跳过原生 top_p=0.98 的 gpt-6-astra / *-sol 及 luna/生图/mini 等模型。',
         codexPassiveDegradationThreshold: '连续降智信号阈值',
         codexPassiveDegradationBlockEnabled: '被动达阈值触发熔断',
         codexPassiveDegradationBlockEnabledDesc: '连续命中降智信号达到阈值后触发熔断停调（需开启「降智自动熔断」），若同时开启「熔断后探针自动重启」将自动排期探针复检恢复。',

@@ -26,6 +26,20 @@ func TestAccountRepository_SetTempUnschedulable_NoRowsAffectedDoesNotWriteOutbox
 	require.NotContains(t, strings.Join(exec.execQueries, "\n"), "scheduler_outbox")
 }
 
+func TestAccountRepository_ClearTempUnschedulable_ResetsPersistedDegradationState(t *testing.T) {
+	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+
+	err := repo.ClearTempUnschedulable(context.Background(), 42)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(exec.execQueries), 1)
+	normalized := normalizeSQLWhitespace(exec.execQueries[0])
+	require.Contains(t, normalized, "SET temp_unschedulable_until = NULL")
+	require.Contains(t, normalized, "codex_passive_degradation")
+	require.Contains(t, normalized, "consecutive_degraded")
+	require.Contains(t, normalized, "codex_degradation_check")
+}
+
 func TestAccountRepository_ResetQuotaUsedAndClearRateLimitCooldown_NoRowsAffectedReturnsNotFoundWithoutOutbox(t *testing.T) {
 	exec := &recordingSQLExecutor{result: rowsAffectedResult(0)}
 	repo := newAccountRepositoryWithSQL(nil, exec, nil)

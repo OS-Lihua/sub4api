@@ -605,7 +605,7 @@ export default {
         codexRecoveryVerifyQuestion: 'Verify reasoning question on recovery',
         codexRecoveryVerifyQuestionDesc: 'Matches vm2api recovery double-check: requires passing both dual-signal and the combinatorial candy puzzle (answer 21) in the same turn before auto-restarting.',
         codexPassiveDegradationEnabled: 'Real-time passive degradation detection (dual-signal)',
-        codexPassiveDegradationEnabledDesc: 'Enabled by default with zero extra upstream traffic. Passively inspects real Codex frontier responses (*-astra / *-sol) using the upstream x-codex-safety-buffering-enabled header and response top_p (0.98 indicates luna fallback on astra); WebSocket turns evaluate top_p on *-astra only, excluding direct luna, image, and mini models.',
+        codexPassiveDegradationEnabledDesc: 'Enabled by default with zero extra upstream traffic. Passively inspects real Codex frontier responses (*-astra / *-sol) using the upstream x-codex-safety-buffering-enabled header and response top_p (0.98 indicates luna fallback on gpt-6.2/6.3-astra); WebSocket turns evaluate top_p only on native top_p=1.0 astra models (gpt-6.2/6.3-astra), skipping native top_p=0.98 gpt-6-astra / *-sol as well as direct luna, image, and mini models.',
         codexPassiveDegradationThreshold: 'Consecutive signal threshold',
         codexPassiveDegradationBlockEnabled: 'Trip circuit breaker at passive threshold',
         codexPassiveDegradationBlockEnabledDesc: 'Trip the degradation circuit breaker once consecutive degraded signals reach the threshold (requires Automatic degradation circuit breaker enabled); schedules active recovery probes when auto-restart is on.',

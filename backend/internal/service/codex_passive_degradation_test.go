@@ -13,7 +13,12 @@ import (
 func TestClassifyCodexPassiveModel(t *testing.T) {
 	require.Equal(t, CodexPassiveModelAstra, ClassifyCodexPassiveModel("gpt-6.3-astra"))
 	require.Equal(t, CodexPassiveModelAstra, ClassifyCodexPassiveModel("openai/gpt-6.2-astra-fast"))
-	require.Equal(t, CodexPassiveModelAstra, ClassifyCodexPassiveModel("gpt-6-astra:high"))
+	// gpt-6-astra shares native top_p=0.98 with gpt-6.1-sol and must follow Sol header-based rules.
+	require.Equal(t, CodexPassiveModelSol, ClassifyCodexPassiveModel("gpt-6-astra"))
+	require.Equal(t, CodexPassiveModelSol, ClassifyCodexPassiveModel("gpt-6-astra:high"))
+	require.Equal(t, CodexPassiveModelSol, ClassifyCodexPassiveModel("openai/gpt-6-astra-fast"))
+	require.Equal(t, CodexPassiveModelSol, ClassifyCodexPassiveModel("gpt-6-astra-xhigh"))
+	require.Equal(t, CodexPassiveModelSol, ClassifyCodexPassiveModel("gpt-6-astra-2026-09-30"))
 	require.Equal(t, CodexPassiveModelSol, ClassifyCodexPassiveModel("gpt-6.1-sol"))
 	require.Equal(t, CodexPassiveModelSol, ClassifyCodexPassiveModel("gpt-6.2-sol"))
 	require.Equal(t, CodexPassiveModelSol, ClassifyCodexPassiveModel("gpt-6-sol"))
@@ -25,6 +30,7 @@ func TestClassifyCodexPassiveModel(t *testing.T) {
 		"openai/gpt-6-luna",
 		"gpt-image-1.5",
 		"gpt-image-2.6-sunburst",
+		"gpt-6-astra-mini",
 		"gpt-6.3-astra-mini",
 		"gpt-5.4",
 		"gpt-5.3-codex",
@@ -119,9 +125,27 @@ func TestEvaluateCodexPassiveDegradation_SolHTTPAndWS(t *testing.T) {
 		require.Nil(t, obs)
 	})
 
-	t.Run("WS sol with top_p=0.98 is always inconclusive", func(t *testing.T) {
-		obs := EvaluateCodexPassiveDegradation("gpt-6.1-sol", "gpt-6.1-sol", nil, CodexPassiveTransportWS, float64Ptr(0.98), false)
-		require.Nil(t, obs)
+	t.Run("WS sol and gpt-6-astra with native top_p=0.98 are always inconclusive", func(t *testing.T) {
+		require.Nil(t, EvaluateCodexPassiveDegradation("gpt-6.1-sol", "gpt-6.1-sol", nil, CodexPassiveTransportWS, float64Ptr(0.98), false))
+		require.Nil(t, EvaluateCodexPassiveDegradation("gpt-6-astra", "gpt-6-astra", nil, CodexPassiveTransportWS, float64Ptr(0.98), false))
+	})
+
+	t.Run("HTTP gpt-6-astra checks safety-buffering header instead of native top_p=0.98", func(t *testing.T) {
+		healthyHdrs := http.Header{
+			"X-Codex-Safety-Buffering-Enabled": []string{"true"},
+		}
+		obsHealthy := EvaluateCodexPassiveDegradation("gpt-6-astra", "gpt-6-astra", healthyHdrs, CodexPassiveTransportHTTP, float64Ptr(0.98), false)
+		require.NotNil(t, obsHealthy)
+		require.False(t, obsHealthy.Degraded)
+		require.Equal(t, "safety_buffering_enabled", obsHealthy.Reason)
+
+		degradedHdrs := http.Header{
+			"X-Request-Id": []string{"req_g6_astra_deg"},
+		}
+		obsDegraded := EvaluateCodexPassiveDegradation("gpt-6-astra", "gpt-6-astra", degradedHdrs, CodexPassiveTransportHTTP, float64Ptr(0.98), false)
+		require.NotNil(t, obsDegraded)
+		require.True(t, obsDegraded.Degraded)
+		require.Equal(t, "safety_buffering_absent", obsDegraded.Reason)
 	})
 }
 
@@ -317,12 +341,35 @@ func TestOpenAIGatewayObserveCodexPassiveDegradation_Integration(t *testing.T) {
 	repo.mu.Unlock()
 	require.Equal(t, int64(77), call.accountID)
 	require.True(t, IsCodexPassiveDegradationReason(call.reason))
+	require.True(t, gw.isOpenAIAccountRuntimeBlocked(&account), "passive block must also engage immediate in-memory scheduling block")
 	require.NotNil(t, st)
 	require.Equal(t, 2, st.ConsecutiveDegraded)
 	require.Equal(t, "safety_buffering_absent_and_top_p_098", st.Reason)
 	require.NotNil(t, autoSt, "passive block must also seed next_check_at for active recovery")
 	require.Equal(t, "degraded", autoSt.Status)
 	require.False(t, autoSt.NextCheckAt.IsZero())
+
+	// Manual recovery via ClearAccountSchedulingBlock clears both runtime block and passive streak
+	gw.ClearAccountSchedulingBlock(account.ID)
+	require.False(t, gw.isOpenAIAccountRuntimeBlocked(&account))
+	repo.mu.Lock()
+	repo.accounts[77].TempUnschedulableUntil = nil
+	repo.accounts[77].TempUnschedulableReason = ""
+	repo.mu.Unlock()
+	account.TempUnschedulableUntil = nil
+	account.TempUnschedulableReason = ""
+	account.Extra = nil
+
+	gw.observeCodexPassiveDegradation(context.Background(), &account, "gpt-6.3-astra", obs, hdrs, CodexPassiveTransportHTTP, false)
+	require.Eventually(t, func() bool {
+		repo.mu.Lock()
+		defer repo.mu.Unlock()
+		afterClear := decodeCodexPassiveDegradationState(repo.accounts[77].Extra)
+		return afterClear != nil && afterClear.ConsecutiveDegraded == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	repo.mu.Lock()
+	require.Len(t, repo.setCalls, 1, "first post-recovery hit must not immediately re-block")
+	repo.mu.Unlock()
 }
 
 func TestCodexPassiveDegradationTrackerCircuitLatchAndExternalReset(t *testing.T) {
@@ -399,4 +446,117 @@ func TestCodexPassiveDegradationTrackerCircuitLatchAndExternalReset(t *testing.T
 	trAfterManualClear := tracker.record(account, degObs, settings)
 	require.Equal(t, 1, trAfterManualClear.state.ConsecutiveDegraded, "external unblock must reset stale streak before counting new hit")
 	require.False(t, trAfterManualClear.shouldBlock)
+}
+
+func TestCodexPassiveDegradationTrackerNaturalExpiryAndCrossPodUnblockReset(t *testing.T) {
+	baseTime := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	now := baseTime
+	tracker := newCodexPassiveDegradationTracker()
+	tracker.now = func() time.Time { return now }
+
+	settings := CodexAutoDegradationCheckSettings{
+		BlockMinutes:          30,
+		CircuitBreakerEnabled: true,
+		AutoRecoverEnabled:    false,
+		PassiveEnabled:        true,
+		PassiveThreshold:      3,
+		PassiveBlockEnabled:   true,
+	}
+	degObs := EvaluateCodexPassiveDegradation(
+		"gpt-6.3-astra",
+		"gpt-6.3-astra",
+		nil,
+		CodexPassiveTransportWS,
+		float64Ptr(0.98),
+		false,
+	)
+	require.NotNil(t, degObs)
+
+	t.Run("natural 30m cooldown expiry with non-nil expired DB timestamp resets streak to 1/3", func(t *testing.T) {
+		account := &Account{
+			ID:          95,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+		}
+		_ = tracker.record(account, degObs, settings)
+		_ = tracker.record(account, degObs, settings)
+		tr3 := tracker.record(account, degObs, settings)
+		require.True(t, tr3.shouldBlock)
+		require.Equal(t, 3, tr3.state.ConsecutiveDegraded)
+
+		// DB persists TempUnschedulableUntil, and no request hits the account until cooldown expires.
+		account.TempUnschedulableUntil = &tr3.blockUntil
+		account.TempUnschedulableReason = tr3.blockReason
+
+		now = tr3.blockUntil.Add(10 * time.Second)
+		trPostExpiry1 := tracker.record(account, degObs, settings)
+		require.Equal(t, 1, trPostExpiry1.state.ConsecutiveDegraded, "expired block must not accumulate into 4/3..20/3")
+		require.False(t, trPostExpiry1.shouldBlock, "first post-expiry turn must start a fresh threshold window")
+
+		trPostExpiry2 := tracker.record(account, degObs, settings)
+		require.Equal(t, 2, trPostExpiry2.state.ConsecutiveDegraded)
+		require.False(t, trPostExpiry2.shouldBlock)
+
+		trPostExpiry3 := tracker.record(account, degObs, settings)
+		require.Equal(t, 3, trPostExpiry3.state.ConsecutiveDegraded)
+		require.True(t, trPostExpiry3.shouldBlock)
+	})
+
+	t.Run("external manual unblock without intermediate turn resets via updated account snapshot", func(t *testing.T) {
+		now = baseTime
+		account := &Account{
+			ID:          102,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+		}
+		_ = tracker.record(account, degObs, settings)
+		_ = tracker.record(account, degObs, settings)
+		tr3 := tracker.record(account, degObs, settings)
+		require.True(t, tr3.shouldBlock)
+
+		// No turn ran while blocked (sawPersistedBlock remains false).
+		// 40s later admin manually recovers the account on another pod / DB.
+		now = baseTime.Add(40 * time.Second)
+		account.TempUnschedulableUntil = nil
+		account.TempUnschedulableReason = ""
+		account.UpdatedAt = now
+		account.Extra = map[string]any{
+			CodexPassiveDegradationExtraKey: CodexPassiveDegradationState{
+				Status:              codexAutoDegradationStatusNormal,
+				ConsecutiveDegraded: 0,
+				ObservedAt:          now,
+			},
+		}
+
+		trAfterRecover := tracker.record(account, degObs, settings)
+		require.Equal(t, 1, trAfterRecover.state.ConsecutiveDegraded)
+		require.False(t, trAfterRecover.shouldBlock)
+	})
+
+	t.Run("fresh tracker entry ignores stale BlockedUntil from Extra when DB block is inactive", func(t *testing.T) {
+		now = baseTime.Add(time.Hour)
+		pastUntil := baseTime.Add(30 * time.Minute)
+		account := &Account{
+			ID:          105,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+			Extra: map[string]any{
+				CodexPassiveDegradationExtraKey: CodexPassiveDegradationState{
+					Status:              codexAutoDegradationStatusDegraded,
+					ConsecutiveDegraded: 20,
+					Threshold:           3,
+					BlockedUntil:        &pastUntil,
+				},
+			},
+		}
+		tr := tracker.record(account, degObs, settings)
+		require.Equal(t, 1, tr.state.ConsecutiveDegraded)
+		require.False(t, tr.shouldBlock)
+	})
 }

@@ -29,10 +29,10 @@ const (
 type CodexPassiveModelClass string
 
 const (
-	// CodexPassiveModelAstra 对应 gpt-6.3-astra / gpt-6.2-astra / gpt-6-astra 等前沿模型：
-	// 同时支持信号 1（HTTP 安全缓冲头）与信号 2（响应 top_p）。
+	// CodexPassiveModelAstra 对应 gpt-6.3-astra / gpt-6.2-astra 等原生 top_p=1.0 的前沿模型：
+	// 同时支持信号 1（HTTP 安全缓冲头）与信号 2（响应 top_p=0.98 降级指纹）。
 	CodexPassiveModelAstra CodexPassiveModelClass = "astra"
-	// CodexPassiveModelSol 对应 gpt-6.1-sol / gpt-6.2-sol / gpt-6-sol 等模型：
+	// CodexPassiveModelSol 对应 gpt-6.1-sol / gpt-6.2-sol / gpt-6-sol 以及同属原生 top_p=0.98 的 gpt-6-astra：
 	// 以信号 1（HTTP 安全缓冲头）为主；绝不将原生 top_p=0.98 单独判为降智，
 	// 但若 top_p=1.0 则保守否决 safety_buffering_absent（因为 luna 回退只返回 0.98）。
 	CodexPassiveModelSol CodexPassiveModelClass = "sol"
@@ -117,13 +117,21 @@ func hasCodexModelToken(norm, token string) bool {
 	return false
 }
 
+func isNativeTopP098AstraBaseModel(base string) bool {
+	norm := strings.ReplaceAll(base, "_", "-")
+	return norm == "gpt-6-astra" || strings.HasPrefix(norm, "gpt-6-astra-")
+}
+
 // ClassifyCodexPassiveModel 将上游模型 ID 分类为被动降智检测敏感度类别。
 func ClassifyCodexPassiveModel(model string) CodexPassiveModelClass {
 	trimmed := strings.ToLower(strings.TrimSpace(model))
 	if trimmed == "" {
 		return CodexPassiveModelNotApplicable
 	}
-	noProvider := strings.TrimPrefix(trimmed, "openai/")
+	noProvider := trimmed
+	if slash := strings.LastIndexByte(trimmed, '/'); slash >= 0 {
+		noProvider = strings.TrimSpace(trimmed[slash+1:])
+	}
 	base := noProvider
 	if idx := strings.IndexByte(noProvider, ':'); idx >= 0 {
 		base = noProvider[:idx]
@@ -137,6 +145,11 @@ func ClassifyCodexPassiveModel(model string) CodexPassiveModelClass {
 		if hasCodexModelToken(base, excluded) {
 			return CodexPassiveModelNotApplicable
 		}
+	}
+	// gpt-6-astra 与 gpt-6.1-sol 同属原生 top_p=0.98 模型（Dubias 共享指纹类 gpt-6-astra/6.1-sol），
+	// 不能在无 HTTP 安全缓冲头的 WebSocket 轮次上仅凭 top_p=0.98 判为 luna 降级。
+	if isNativeTopP098AstraBaseModel(base) {
+		return CodexPassiveModelSol
 	}
 	if hasCodexModelToken(base, "astra") {
 		return CodexPassiveModelAstra
@@ -258,7 +271,11 @@ func EvaluateCodexPassiveDegradation(
 			case sig.HasUpstreamHTTPHeaders:
 				if !topPIsNormal {
 					decided, degraded, reason = true, true, "safety_buffering_absent"
-					detail = "HTTP 响应缺少 x-codex-safety-buffering-enabled 头 (sol 疑似降级)"
+					if hasCodexModelToken(strings.ToLower(upstreamModel), "astra") {
+						detail = "HTTP 响应缺少 x-codex-safety-buffering-enabled 头 (gpt-6-astra 疑似降级)"
+					} else {
+						detail = "HTTP 响应缺少 x-codex-safety-buffering-enabled 头 (sol 疑似降级)"
+					}
 				}
 			}
 		}
@@ -412,6 +429,7 @@ func IsCodexPassiveDegradationReason(rawReason string) bool {
 type codexPassiveAccountEntry struct {
 	state             CodexPassiveDegradationState
 	lastPersistedAt   time.Time
+	blockedAt         time.Time
 	sawPersistedBlock bool
 }
 
@@ -471,24 +489,46 @@ func (t *codexPassiveDegradationTracker) record(
 	}
 	blockDuration := time.Duration(blockMinutes) * time.Minute
 
-	hasPersistedOwnBlock := account.TempUnschedulableUntil != nil && IsCodexDegradationBlockReason(account.TempUnschedulableReason)
+	hasActivePersistedOwnBlock := account.TempUnschedulableUntil != nil &&
+		now.Before(*account.TempUnschedulableUntil) &&
+		IsCodexDegradationBlockReason(account.TempUnschedulableReason)
+	persistedPassive := decodeCodexPassiveDegradationState(account.Extra)
 	entry, exists := t.entries[account.ID]
 	if !exists {
 		entry = &codexPassiveAccountEntry{}
-		if prev := decodeCodexPassiveDegradationState(account.Extra); prev != nil {
-			entry.state = *prev
+		if persistedPassive != nil {
+			entry.state = *persistedPassive
 		}
-		entry.sawPersistedBlock = hasPersistedOwnBlock
-		t.entries[account.ID] = entry
-	} else {
-		if hasPersistedOwnBlock {
-			entry.sawPersistedBlock = true
-		} else if entry.sawPersistedBlock && entry.state.BlockedUntil != nil {
-			// 封锁曾落库生效后被主动探针恢复或管理员手动解除，同步清零内存中的历史连续计数与封锁时间戳。
+		// 若 DB 中的历史封锁已自然到期或已被管理员/探针解除，不得复活旧封锁窗口与旧连续计数。
+		if entry.state.BlockedUntil != nil && !hasActivePersistedOwnBlock {
 			entry.state.Status = codexAutoDegradationStatusNormal
 			entry.state.ConsecutiveDegraded = 0
 			entry.state.BlockedUntil = nil
-			entry.sawPersistedBlock = false
+		}
+		entry.sawPersistedBlock = hasActivePersistedOwnBlock
+		t.entries[account.ID] = entry
+	} else {
+		if hasActivePersistedOwnBlock {
+			entry.sawPersistedBlock = true
+		} else if entry.state.BlockedUntil != nil {
+			blockWindowExpired := !now.Before(*entry.state.BlockedUntil)
+			persistedResetAfterBlock := !entry.blockedAt.IsZero() &&
+				persistedPassive != nil &&
+				persistedPassive.BlockedUntil == nil &&
+				persistedPassive.Status == codexAutoDegradationStatusNormal &&
+				!persistedPassive.ObservedAt.Before(entry.blockedAt)
+			updatedAfterBlock := !entry.blockedAt.IsZero() &&
+				!account.UpdatedAt.IsZero() &&
+				account.UpdatedAt.After(entry.blockedAt.Add(5*time.Second))
+			if blockWindowExpired || entry.sawPersistedBlock || persistedResetAfterBlock || updatedAfterBlock {
+				// 封锁窗口已自然到期，或封锁生效后被主动探针恢复 / 管理员手动解除：
+				// 同步清零内存中的历史连续计数与封锁时间戳，从 0 开始新一轮阈值计数。
+				entry.state.Status = codexAutoDegradationStatusNormal
+				entry.state.ConsecutiveDegraded = 0
+				entry.state.BlockedUntil = nil
+				entry.blockedAt = time.Time{}
+				entry.sawPersistedBlock = false
+			}
 		}
 	}
 
@@ -517,14 +557,15 @@ func (t *codexPassiveDegradationTracker) record(
 		entry.state.ConsecutiveDegraded++
 		tr.shouldPersist = true
 		if canBlock && entry.state.ConsecutiveDegraded >= threshold {
-			if entry.state.BlockedUntil == nil || !now.Before(*entry.state.BlockedUntil) {
+			if !hasActivePersistedOwnBlock && (entry.state.BlockedUntil == nil || !now.Before(*entry.state.BlockedUntil)) {
 				recheckAt := now.Add(blockDuration)
 				until := recheckAt
 				if circuitLatchActive {
 					until = recheckAt.Add(codexDegradationCircuitLeaseGrace(blockDuration))
 				}
 				entry.state.BlockedUntil = &until
-				entry.sawPersistedBlock = hasPersistedOwnBlock
+				entry.blockedAt = now
+				entry.sawPersistedBlock = hasActivePersistedOwnBlock
 				tr.shouldBlock = true
 				tr.circuitOpen = circuitLatchActive
 				tr.recheckAt = recheckAt
@@ -536,6 +577,7 @@ func (t *codexPassiveDegradationTracker) record(
 		entry.state.Status = codexAutoDegradationStatusNormal
 		entry.state.ConsecutiveDegraded = 0
 		entry.state.BlockedUntil = nil
+		entry.blockedAt = time.Time{}
 		entry.sawPersistedBlock = false
 		stateChanged := prevStatus != codexAutoDegradationStatusNormal || prevConsecutive > 0 || prevBlockedUntil != nil
 		if stateChanged || entry.lastPersistedAt.IsZero() || now.Sub(entry.lastPersistedAt) >= codexPassiveHealthyPersistMinInterval {
@@ -633,6 +675,10 @@ func (s *OpenAIGatewayService) observeCodexPassiveDegradation(
 			"degraded_signal: account_id=%d model=%s transport=%s reason=%s streak=%d/%d block=%v",
 			account.ID, obs.Model, obs.Transport, obs.Reason, tr.state.ConsecutiveDegraded, tr.state.Threshold, tr.shouldBlock,
 		)
+	}
+	if tr.shouldBlock {
+		// 立即设置本进程内存级停调，防止异步落库与调度快照同步完成前继续把新请求分到该账号。
+		s.BlockAccountScheduling(account, tr.blockUntil, CodexPassiveDegradationReasonSource)
 	}
 	if !tr.shouldPersist && !tr.shouldBlock && !tr.shouldUnblock {
 		return
