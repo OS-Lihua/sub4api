@@ -93,7 +93,7 @@ func sanitizeMultipartHeaderFilename(name string) string {
 
 func buildZeroCopyVideoMultipartBody(filename string, videoData []byte) (contentType string, contentLength int64, openBody func() io.ReadCloser) {
 	boundary := multipart.NewWriter(io.Discard).Boundary()
-	safeFilename := sanitizeMultipartHeaderFilename(filename)
+	safeFilename := openaivideo.VideoFilename(sanitizeMultipartHeaderFilename(filename), videoData)
 
 	prefixBytes := []byte("--" + boundary +
 		"\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\n" +
@@ -101,7 +101,7 @@ func buildZeroCopyVideoMultipartBody(filename string, videoData []byte) (content
 		"\r\n--" + boundary +
 		"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" +
 		safeFilename +
-		"\"\r\nContent-Type: video/mp4\r\n\r\n")
+		"\"\r\nContent-Type: " + openaivideo.VideoContentType(videoData) + "\r\n\r\n")
 	suffixBytes := []byte("\r\n--" + boundary + "--\r\n")
 	contentType = "multipart/form-data; boundary=" + boundary
 	contentLength = int64(len(prefixBytes)) + int64(len(videoData)) + int64(len(suffixBytes))

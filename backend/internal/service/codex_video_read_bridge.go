@@ -220,7 +220,7 @@ func (a *Account) CodexVideoReadBridgeOverride() *bool {
 	return boolOverrideFromMap(openaiConfig, featureKeyCodexVideoReadBridge, CodexVideoReadBridgeLegacyExtraKey)
 }
 
-// VideoStore returns the in-memory MP4 staging store for server-side video_read.
+// VideoStore returns the in-memory video staging store for server-side video_read.
 func (s *OpenAIGatewayService) VideoStore() *openaivideo.Store {
 	if s == nil {
 		return nil

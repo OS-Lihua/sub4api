@@ -65,7 +65,7 @@ const DefaultUpstreamResponseReadMaxBytes int64 = 128 * 1024 * 1024
 // 可通过 gateway.models_list_read_max_bytes 配置项覆盖。
 const DefaultModelsListReadMaxBytes int64 = 8 * 1024 * 1024
 
-// Per-instance limits for hosted video_read, independent of MP4 staging.
+// Per-instance limits for hosted video_read, independent of video staging.
 const (
 	DefaultCodexVideoReadMaxConcurrency        = 32
 	DefaultCodexVideoReadMaxWorkingBytes int64 = 512 << 20
@@ -1032,13 +1032,13 @@ type GatewayConfig struct {
 	// CodexImageGenerationBridgeEnabled: 是否为 Codex `/v1/responses` 自动注入 image_generation 工具和桥接指令。
 	// 默认关闭，避免纯文本 Codex 请求被意外改写；显式携带 image_generation 工具的请求仍按分组能力转发。
 	CodexImageGenerationBridgeEnabled bool `mapstructure:"codex_image_generation_bridge_enabled"`
-	// CodexVideoReadBridgeEnabled: 是否启用 OpenAI 进程内内存 MP4 暂存（/v1/files）与 `/v1/responses` video_read 服务端桥接。
+	// CodexVideoReadBridgeEnabled: 是否启用 OpenAI 进程内内存 MP4 或 WebM 暂存（/v1/files）与 `/v1/responses` video_read 服务端桥接。
 	// 默认关闭（需显式开启）；对直连 OpenAI OAuth 生效，OpenAI API Key 账号需在账号级显式开启 `extra.codex_video_read_bridge=true`。
 	// 暂存文件仅驻留当前实例内存（不落盘、不写入 Redis），多副本部署需在网关/负载均衡层按 Authorization 头保持副本亲和。
 	CodexVideoReadBridgeEnabled bool `mapstructure:"codex_video_read_bridge_enabled"`
 	// 单实例所有账号共享的 video_read 并发上限，每次完整的视频读取占用一个名额。
 	CodexVideoReadMaxConcurrency int `mapstructure:"codex_video_read_max_concurrency"`
-	// 单实例所有 video_read 请求共享的处理内存预算（字节），不含 MP4 暂存。
+	// 单实例所有 video_read 请求共享的处理内存预算（字节），不含视频暂存。
 	CodexVideoReadMaxWorkingBytes int64 `mapstructure:"codex_video_read_max_working_bytes"`
 	// ForcedCodexInstructionsTemplateFile: 服务端强制附加到 Codex 顶层 instructions 的模板文件路径。
 	// 模板渲染后会直接覆盖最终 instructions；若需要保留客户端 system 转换结果，请在模板中显式引用 {{ .ExistingInstructions }}。

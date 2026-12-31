@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -829,10 +830,15 @@ func newOAuthVideoTestAccount(id int64, priority int, modelMapping map[string]an
 
 func buildMultipartMP4Request(t *testing.T, path, bearerKey string, data []byte) *http.Request {
 	t.Helper()
+	return buildMultipartVideoRequest(t, path, bearerKey, "demo.mp4", data)
+}
+
+func buildMultipartVideoRequest(t *testing.T, path, bearerKey, filename string, data []byte) *http.Request {
+	t.Helper()
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
 	require.NoError(t, writer.WriteField("purpose", "user_data"))
-	part, err := writer.CreateFormFile("file", "demo.mp4")
+	part, err := writer.CreateFormFile("file", filename)
 	require.NoError(t, err)
 	_, err = part.Write(data)
 	require.NoError(t, err)
@@ -2008,9 +2014,20 @@ func TestGatewayVideoReadCompositeDeleteBypassDoesNotBreakCustomVoicesAndInfligh
 }
 
 func TestGatewayVideoReadAPIKeyCascadingAndFailover(t *testing.T) {
-	t.Run("2-hop Sub2API APIKey relay cascades to upstream Sub2API OAuth and cleans up remote staging", func(t *testing.T) {
+	checkCascade := func(t *testing.T, ext string, video []byte) {
+		t.Helper()
 		upstreamOAuth := newOAuthVideoTestAccount(8801, 1, nil)
 		upstreamHarness := newVideoRouteHarness(t, true, service.PlatformOpenAI, []service.Account{upstreamOAuth})
+		upstreamHarness.upstream.customReply = func(_ int64, req *http.Request, body []byte) *http.Response {
+			switch {
+			case req.URL.Path == "/backend-api/files":
+				require.Equal(t, "video."+ext, gjson.GetBytes(body, "file_name").String())
+			case req.Method == http.MethodPut:
+				require.Equal(t, "video/"+ext, req.Header.Get("Content-Type"))
+				require.Equal(t, video, body)
+			}
+			return nil
+		}
 
 		// Higher-priority unopted API key (priority 1) must be skipped; opted-in API key (priority 2)
 		// enables staging for the group even when global default is off.
@@ -2052,6 +2069,15 @@ func TestGatewayVideoReadAPIKeyCascadingAndFailover(t *testing.T) {
 		downstreamHarness.upstream.customReply = func(accountID int64, req *http.Request, body []byte) *http.Response {
 			require.Equal(t, int64(8701), accountID, "unopted API key must never be called for video_read")
 			require.Equal(t, "upstream-sub2api.internal", req.URL.Host)
+			if req.Method == http.MethodPost && req.URL.Path == "/v1/files" {
+				upload := req.Clone(req.Context())
+				upload.Body = io.NopCloser(bytes.NewReader(body))
+				file, header, err := upload.FormFile("file")
+				require.NoError(t, err)
+				require.NoError(t, file.Close())
+				require.Equal(t, "demo."+ext, header.Filename)
+				require.Equal(t, "video/"+ext, header.Header.Get("Content-Type"))
+			}
 
 			forwardedReq := httptest.NewRequest(req.Method, req.URL.RequestURI(), bytes.NewReader(body))
 			forwardedReq.Header = req.Header.Clone()
@@ -2061,10 +2087,11 @@ func TestGatewayVideoReadAPIKeyCascadingAndFailover(t *testing.T) {
 			return w.Result()
 		}
 
-		// 1. Upload MP4 to downstream Sub2API (/v1/files enabled by API key account opt-in).
+		// 1. Upload a video to the downstream gateway via API key opt-in.
 		wUpload := httptest.NewRecorder()
-		downstreamHarness.router.ServeHTTP(wUpload, buildMultipartMP4Request(t, "/v1/files", "sk-video-alice", routeTestMP4Bytes()))
+		downstreamHarness.router.ServeHTTP(wUpload, buildMultipartVideoRequest(t, "/v1/files", "sk-video-alice", "demo."+ext, video))
 		require.Equal(t, http.StatusOK, wUpload.Code, "%s", wUpload.Body.String())
+		require.Equal(t, "demo."+ext, gjson.GetBytes(wUpload.Body.Bytes(), "filename").String())
 		localFileID := gjson.GetBytes(wUpload.Body.Bytes(), "id").String()
 		require.True(t, strings.HasPrefix(localFileID, "file-"))
 
@@ -2116,6 +2143,15 @@ func TestGatewayVideoReadAPIKeyCascadingAndFailover(t *testing.T) {
 		downstreamHarness.router.ServeHTTP(wDel, reqDel)
 		require.Equal(t, http.StatusOK, wDel.Code, "%s", wDel.Body.String())
 		require.True(t, gjson.GetBytes(wDel.Body.Bytes(), "deleted").Bool())
+	}
+	t.Run("2-hop MP4 relay and cleanup", func(t *testing.T) {
+		checkCascade(t, "mp4", routeTestMP4Bytes())
+	})
+	t.Run("2-hop WebM relay and cleanup", func(t *testing.T) {
+		// One 32x32 green frame encoded with libvpx. No encoder needed in CI.
+		video, err := os.ReadFile("testdata/one-frame.webm")
+		require.NoError(t, err)
+		checkCascade(t, "webm", video)
 	})
 
 	t.Run("APIKey /v1/files 404 fails over cleanly to fallback OAuth account", func(t *testing.T) {

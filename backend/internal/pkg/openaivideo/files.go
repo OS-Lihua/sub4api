@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	// DefaultMaxFileBytes bounds a single uploaded MP4 file (32 MiB).
+	// DefaultMaxFileBytes bounds a single uploaded video (32 MiB).
 	DefaultMaxFileBytes int64 = 32 << 20
 	// DefaultMaxTotalBytes bounds stored plus in-flight upload memory (128 MiB).
 	DefaultMaxTotalBytes int64 = 128 << 20
@@ -44,7 +44,7 @@ const (
 	// inspection loops per instance so unpooled JSON/HTTP scratch allocations
 	// remain strictly bounded.
 	DefaultMaxActiveReads = config.DefaultCodexVideoReadMaxConcurrency
-	// DefaultTTL is how long an uploaded MP4 remains readable in memory.
+	// DefaultTTL is how long an uploaded video remains readable in memory.
 	DefaultTTL = 15 * time.Minute
 	// DefaultUploadTimeout bounds the total wall-clock read duration of one
 	// upload so slow trickling chunked streams cannot pin staging quota.
@@ -109,7 +109,7 @@ func DeriveOwnerHash(userID, apiKeyID int64, apiKey string) (OwnerHash, bool) {
 	return owner, true
 }
 
-// Store keeps short-lived uploaded MP4 videos in memory only. Bytes never touch
+// Store keeps short-lived uploaded videos in memory only. Bytes never touch
 // disk, are addressed by an opaque random ID, and are visible only to the
 // caller identity that uploaded them. Global, per-user, and per-caller limits
 // count in-flight reservations, stored files, and leased removals.
@@ -660,8 +660,8 @@ func (s *Store) Upload(c *gin.Context, owner OwnerHash, hasOwner bool) {
 		writeFileError(c, http.StatusBadRequest, "invalid_request_error", "missing_file", "file", "file is required")
 		return
 	}
-	if errMP4 := ValidateMP4(data); errMP4 != nil {
-		writeFileError(c, http.StatusBadRequest, "invalid_request_error", "invalid_file_format", "file", "file must be an MP4 video: "+errMP4.Error())
+	if err := validateVideo(data); err != nil {
+		writeFileError(c, http.StatusBadRequest, "invalid_request_error", "invalid_file_format", "file", "file must be an MP4 or WebM video: "+err.Error())
 		return
 	}
 	// Trim the read buffer to its exact size when the transient copy fits the
@@ -673,7 +673,7 @@ func (s *Store) Upload(c *gin.Context, owner OwnerHash, hasOwner bool) {
 		s.releaseExtra(owner, int64(len(data)))
 	}
 
-	id, entry, ok := s.commit(owner, data, sanitizeFilename(filename), reserved)
+	id, entry, ok := s.commit(owner, data, VideoFilename(filename, data), reserved)
 	if !ok {
 		writeFileError(c, http.StatusServiceUnavailable, "server_error", "video_storage_full", "", "Temporary video storage is full; retry later")
 		return

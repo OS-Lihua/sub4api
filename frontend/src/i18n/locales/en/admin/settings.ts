@@ -504,7 +504,7 @@ export default {
         audioHint: "With direct OAuth, compatible models receive both frames and audio. This may increase usage. Turning this off limits analysis to frames. The original video is still uploaded. API key relays follow their upstream settings.",
         concurrency: "Concurrent video reads per instance",
         memory: "Shared working memory per instance (MiB)",
-        limitHint: "Leave blank to use the deployment values ({count} concurrent reads, {memory} MiB). MP4 staging has a separate budget. Each read uses one account slot shared with text and audio.",
+        limitHint: "Leave blank to use the deployment values ({count} concurrent reads, {memory} MiB). MP4 and WebM files share a separate staging budget of 128 MiB, with a 32 MiB limit per file. Each read uses one account slot shared with text and audio.",
         invalidLimits: "Enter positive whole numbers for video concurrency and working memory (MiB), or leave them blank to use the deployment values.",
       },
       gatewayForwarding: {

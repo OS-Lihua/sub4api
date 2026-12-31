@@ -497,7 +497,7 @@ export default {
         audioHint: '直连 OAuth 时，支持音频输入的模型会同时分析画面和声音，可能增加用量。关闭后只读取画面，原始视频仍会上传。API Key 中继由上游决定。',
         concurrency: '单实例视频并发上限',
         memory: '单实例共享处理内存（MiB）',
-        limitHint: '留空沿用部署值（{count} 路并发、{memory} MiB）。处理内存不含 MP4 暂存。每次视频读取占用一个账号并发名额，与文本和音频共用。',
+        limitHint: '留空沿用部署值（{count} 路并发、{memory} MiB）。MP4 和 WebM 视频共用独立的 128 MiB 暂存空间，单文件上限 32 MiB。每次视频读取占用一个账号并发名额，与文本和音频共用。',
         invalidLimits: '视频并发上限和处理内存（MiB）请填写正整数，或留空使用部署值。',
       },
       gatewayForwarding: {

@@ -858,7 +858,7 @@ export default {
         codexImageToolBadgeBlock: 'Client image tools stripped',
         codexVideoReadBridge: 'Codex video_read bridge',
         codexVideoReadBridgeDesc:
-          'Direct OpenAI OAuth accounts can stage MP4s in memory (/v1/files) and read video via non-streaming /v1/responses. With ctx_pool enabled, model turns reuse a WebSocket. Uploads and frame extraction stay on HTTP. Account settings override channel and deployment defaults. Disable in System Settings stops all accounts.',
+          'Direct OpenAI OAuth accounts can stage MP4 and WebM videos in memory (/v1/files) and read video via non-streaming /v1/responses. With ctx_pool enabled, model turns reuse a WebSocket. Uploads and media extraction use HTTP. Account settings override channel and deployment defaults. Disable in System Settings stops all accounts.',
         codexVideoReadBridgeApiKeyDesc:
           'Controls /v1/files upload and non-streaming /v1/responses video_read relay for OpenAI API key accounts. Requires an upstream that supports video_read and explicit opt-in for this account. Disable in System Settings stops all accounts.',
         codexVideoReadBridgeInherit: 'Follow channel / global',
