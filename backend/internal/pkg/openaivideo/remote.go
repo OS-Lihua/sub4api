@@ -170,7 +170,7 @@ func (r Remote) Upload(ctx context.Context, data []byte, model string) (string, 
 
 	createDoc := ojson.NewDocString(`{}`)
 	if err := setAll(createDoc,
-		"file_name", videoFileName(data),
+		"file_name", VideoFilename("", data),
 		"file_size", len(data),
 		"use_case", fileUseCase,
 	); err != nil {
@@ -349,6 +349,8 @@ func putBlob(ctx context.Context, do HTTPDoFunc, target *url.URL, uploadHeaders 
 			return fmt.Errorf("openaivideo: build blob upload request for %s", host)
 		}
 		req.ContentLength = int64(len(data))
+		// Explicit signed upload headers below take precedence.
+		req.Header.Set("Content-Type", VideoContentType(data))
 		req.Header.Set("x-ms-blob-type", "BlockBlob")
 		req.Header.Set("x-ms-client-request-id", requestID)
 		for name, value := range uploadHeaders {
@@ -872,13 +874,6 @@ func isResponseFor(message []byte, id string) bool {
 		return false
 	}
 	return strings.TrimSpace(parsed.Get("id").Raw) == id && (parsed.Get("result").Exists() || parsed.Get("error").Exists())
-}
-
-func videoFileName(data []byte) string {
-	if bytes.HasPrefix(data, []byte{0x1a, 0x45, 0xdf, 0xa3}) {
-		return "video.webm"
-	}
-	return "video.mp4"
 }
 
 func validImageMIME(mimeType string) bool {

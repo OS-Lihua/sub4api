@@ -26,13 +26,13 @@ func videoCallerOwner(subject middleware2.AuthSubject, apiKey *service.APIKey) (
 	return openaivideo.DeriveOwnerHash(subject.UserID, apiKey.ID, secret)
 }
 
-// IsVideoReadBridgeEnabledForAPIKey reports whether temporary MP4 staging and
+// IsVideoReadBridgeEnabledForAPIKey reports whether temporary video staging and
 // server-side video_read bridging are enabled for apiKey's group.
 func (h *OpenAIGatewayHandler) IsVideoReadBridgeEnabledForAPIKey(ctx context.Context, apiKey *service.APIKey) bool {
 	return h != nil && h.gatewayService != nil && h.gatewayService.IsCodexVideoReadBridgeEnabledForAPIKey(ctx, apiKey)
 }
 
-// UploadVideoFile handles POST /v1/files for temporary in-memory MP4 staging.
+// UploadVideoFile handles POST /v1/files for temporary in-memory MP4 and WebM staging.
 func (h *OpenAIGatewayHandler) UploadVideoFile(c *gin.Context) {
 	apiKey, hasAPIKey := middleware2.GetAPIKeyFromContext(c)
 	subject, hasSubject := middleware2.GetAuthSubjectFromContext(c)
@@ -56,7 +56,7 @@ func (h *OpenAIGatewayHandler) UploadVideoFile(c *gin.Context) {
 	h.gatewayService.VideoStore().Upload(c, owner, ok)
 }
 
-// DeleteVideoFile handles DELETE /v1/files/:file_id for staged MP4 cleanup.
+// DeleteVideoFile handles DELETE /v1/files/:file_id for staged video cleanup.
 func (h *OpenAIGatewayHandler) DeleteVideoFile(c *gin.Context) {
 	apiKey, hasAPIKey := middleware2.GetAPIKeyFromContext(c)
 	subject, hasSubject := middleware2.GetAuthSubjectFromContext(c)

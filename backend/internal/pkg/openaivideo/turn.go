@@ -42,7 +42,7 @@ func WithFile(ctx context.Context, id string, data []byte) context.Context {
 func WithFileWithName(ctx context.Context, id, filename string, data []byte) context.Context {
 	return context.WithValue(ctx, fileKey{}, stagedFile{
 		id:       id,
-		filename: sanitizeFilename(filename),
+		filename: VideoFilename(filename, data),
 		data:     data,
 	})
 }
@@ -102,7 +102,7 @@ func FileID(ctx context.Context) string {
 }
 
 // FileName returns the sanitized staged video filename attached to ctx,
-// defaulting to "video.mp4" when none was recorded.
+// defaulting to the container's generic filename when none was supplied.
 func FileName(ctx context.Context) string {
 	if name := strings.TrimSpace(fileFromContext(ctx).filename); name != "" {
 		return name
