@@ -864,7 +864,7 @@ func (s *OpenAIGatewayService) forwardWithoutHostedWebSearch(ctx context.Context
 			return nil, err
 		}
 		_, hasPreviousResponseID := wsReqBody["previous_response_id"]
-		allowOverloadReplay := openAIWSPayloadString(wsReqBody, "previous_response_id") == "" &&
+		standaloneRequest := openAIWSPayloadString(wsReqBody, "previous_response_id") == "" &&
 			openAIWSPayloadStringFromRaw(wsClientIdentityBody, "previous_response_id") == ""
 		logOpenAIWSModeDebug(
 			"forward_start account_id=%d account_type=%s model=%s stream=%v has_previous_response_id=%v",
@@ -978,7 +978,7 @@ func (s *OpenAIGatewayService) forwardWithoutHostedWebSearch(ctx context.Context
 				attempt,
 				wsLastFailureReason,
 				&agentTaskRecoveryTried,
-				allowOverloadReplay,
+				standaloneRequest,
 			)
 			if wsErr == nil {
 				break
@@ -1080,6 +1080,10 @@ func (s *OpenAIGatewayService) forwardWithoutHostedWebSearch(ctx context.Context
 				firstTokenMs,
 				wsAttempts,
 			)
+		}
+		// Preserve an interrupted stream's metered usage and pricing context.
+		// Unmetered closes return a nil result and only create an Ops failure.
+		if wsResult != nil && (wsErr == nil || wsResult.UpstreamTerminalEvent != "") {
 			wsResult.UpstreamModel = upstreamModel
 			if wsResult.BillingModel == "" {
 				wsResult.BillingModel = billingModel
@@ -1089,7 +1093,7 @@ func (s *OpenAIGatewayService) forwardWithoutHostedWebSearch(ctx context.Context
 				wsResult.ImageInputSize = imageInputSize
 				wsResult.BillingModel = imageBillingModel
 			}
-			return wsResult, nil
+			return wsResult, wsErr
 		}
 		var failoverErr *UpstreamFailoverError
 		if errors.As(wsErr, &failoverErr) {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/MACOS-DO/sub4api/internal/pkg/apicompat"
 	"github.com/MACOS-DO/sub4api/internal/pkg/logger"
+	"github.com/MACOS-DO/sub4api/internal/pkg/openai"
 	"github.com/MACOS-DO/sub4api/internal/util/responseheaders"
 	"github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -26,6 +27,85 @@ func isOpenAIWSGracefulClose(err error) bool {
 	default:
 		return false
 	}
+}
+
+// A tool item can be buffered before the first delta. Check every event,
+// including snapshots, and fail closed for unfamiliar output types.
+func openAIWSTextOnlyEvent(eventType string, message []byte) bool {
+	switch eventType {
+	case "response.created", "response.in_progress":
+		return !gjson.GetBytes(message, "response.output.0").Exists()
+	case "response.output_item.added":
+		switch gjson.GetBytes(message, "item.type").String() {
+		case "message", "reasoning":
+			return gjson.GetBytes(message, "item.status").String() != "completed"
+		}
+	case "response.output_item.done":
+		// Completed messages can already be in the client's history.
+		return gjson.GetBytes(message, "item.type").String() == "reasoning"
+	case "response.content_part.added", "response.content_part.done":
+		return gjson.GetBytes(message, "part.type").String() == "output_text"
+	case "response.output_text.delta", "response.output_text.done",
+		"response.reasoning_text.delta", "response.reasoning_text.done",
+		"response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+		"response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
+		"keepalive", "codex.rate_limits":
+		return true
+	}
+	return false
+}
+
+// Codex CLI retries response.failed/server_error within its stream retry
+// budget. ForceCodexCLI also covers clients without that retry contract.
+func openAIWSRestartRetryClient(userAgent string) bool {
+	originator, _, _ := openai.PairCodexClientIdentity(userAgent)
+	switch originator {
+	case openai.CodexDefaultOriginator, openai.CodexCLIOriginator, "codex_exec":
+		return true
+	}
+	return false
+}
+
+// Do not copy the peer's free-form reason into the terminal frame or the Ops row.
+func openAIWSPeerCloseEvent(responseID, model string, retryable bool) (string, []byte) {
+	if retryable {
+		return "response.failed", buildOpenAIWSHTTPBridgeFailedEvent(responseID, model,
+			[]byte(`{"error":{"type":"upstream_error","code":"server_error"}}`),
+			"Upstream connection closed before the response completed.")
+	}
+	// This object contains only JSON primitives.
+	payload, _ := json.Marshal(gin.H{
+		"type": "response.incomplete",
+		"response": gin.H{
+			"id":                 responseID,
+			"object":             "response",
+			"status":             "incomplete",
+			"incomplete_details": gin.H{"reason": "server_error"},
+		},
+	})
+	return "response.incomplete", payload
+}
+
+func recordOpenAIWSPeerClose(c *gin.Context, account *Account, responseID, connID, closeStatus, terminal string) error {
+	msg := "Upstream WebSocket closed before response completion: " + closeStatus
+	detail := "conn_id=" + connID + " close_status=" + closeStatus + " client_event=" + terminal
+	// A WS close has no upstream HTTP status. Don't inherit one from a prior attempt.
+	c.Set(OpsUpstreamStatusCodeKey, 0)
+	setOpsUpstreamError(c, 0, msg, detail)
+	proxyID, proxyName := opsUpstreamWSProxyAttribution(account)
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		Platform:          account.Platform,
+		AccountID:         account.ID,
+		AccountName:       account.Name,
+		ProxyID:           proxyID,
+		ProxyName:         proxyName,
+		UpstreamRequestID: responseID,
+		Kind:              "ws_error",
+		Message:           msg,
+		Detail:            detail,
+	})
+	MarkOpsStreamFailure(c, "upstream_error", "upstream_ws_closed", msg, http.StatusBadGateway)
+	return fmt.Errorf("upstream response failed: %s", msg)
 }
 
 func (s *OpenAIGatewayService) forwardOpenAIWSV2(
@@ -46,7 +126,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	attempt int,
 	lastFailureReason string,
 	agentTaskRecoveryTried *bool,
-	allowOverloadReplay bool,
+	standaloneRequest bool,
 ) (*OpenAIForwardResult, error) {
 	if s == nil || account == nil {
 		return nil, wrapOpenAIWSFallback("invalid_state", errors.New("service or account is nil"))
@@ -438,6 +518,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	completedOutputKnown := false
 	wroteDownstream := false
 	upstreamOutputStarted := false
+	textOnly := true
 	needModelReplace := originalModel != mappedModel
 	var mappedModelBytes []byte
 	if needModelReplace && mappedModel != "" {
@@ -669,22 +750,40 @@ readLoop:
 				}
 				break
 			}
-			if wroteDownstream && reqStream && isOpenAIWSGracefulClose(readErr) {
-				incomplete := map[string]any{
-					"type": "response.incomplete",
-					"response": map[string]any{
-						"id":                 responseID,
-						"object":             "response",
-						"status":             "incomplete",
-						"incomplete_details": map[string]any{"reason": "server_error"},
-					},
+			if reqStream && isOpenAIWSGracefulClose(readErr) {
+				// Never bind a dead connection or its turn state, even on a
+				// transparent reconnect before the first downstream byte.
+				if handshakeTurnState != "" && !wroteDownstream {
+					c.Header(openAIWSTurnStateHeader, previousTurnStateHeader)
 				}
-				if eventBytes, marshalErr := json.Marshal(incomplete); marshalErr == nil {
-					upstreamTerminalEvent = "response.incomplete"
-					terminalEventCount++
-					emitStreamMessage(eventBytes, true)
-					break readLoop
+				handshakeTurnState = ""
+				metered := openAIUsageHasTokens(usage) || imageCounter.Count() > 0
+				if !wroteDownstream && textOnly && !metered {
+					return nil, wrapOpenAIWSFallback(classifyOpenAIWSReadFallbackReason(readErr), readErr)
 				}
+				// Never replay a partial stream here. Only the CLI may retry
+				// unmetered text when it has the full original request.
+				retryable := textOnly && !metered && standaloneRequest && isCodexCLI &&
+					websocket.CloseStatus(readErr) == websocket.StatusServiceRestart &&
+					openAIWSRestartRetryClient(c.GetHeader("User-Agent"))
+				var eventBytes []byte
+				upstreamTerminalEvent, eventBytes = openAIWSPeerCloseEvent(responseID, originalModel, retryable)
+				emitStreamMessage(eventBytes, true)
+				if clientDisconnected {
+					return resultWithUsage(), fmt.Errorf("openai ws stream incomplete after client disconnect: %w", context.Canceled)
+				}
+				MarkResponseCommitted(c)
+				err := recordOpenAIWSPeerClose(c, account, responseID, connID, closeStatus, upstreamTerminalEvent)
+				if firstTokenMs != nil {
+					SetOpsLatencyMs(c, OpsTimeToFirstTokenMsKey, int64(*firstTokenMs))
+				}
+				if !metered {
+					return nil, err
+				}
+				result := resultWithUsage()
+				result.ImageCount = imageCounter.Count()
+				result.ImageOutputSizes = imageCounter.Sizes()
+				return result, err
 			}
 			if !wroteDownstream {
 				return nil, wrapOpenAIWSFallback(classifyOpenAIWSReadFallbackReason(readErr), readErr)
@@ -697,6 +796,9 @@ readLoop:
 		}
 
 		eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(message)
+		if reqStream && textOnly {
+			textOnly = openAIWSTextOnlyEvent(eventType, message)
+		}
 		if eventType == "" {
 			continue
 		}
@@ -774,7 +876,7 @@ readLoop:
 			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
 			// The successful handshake can carry a stale quota snapshot.
 			turnCapacity := isOpenAICodexTurnCapacity(account, http.StatusTooManyRequests, nil, message)
-			if allowOverloadReplay && !wroteDownstream && !upstreamOutputStarted && !clientDisconnected &&
+			if standaloneRequest && !wroteDownstream && !upstreamOutputStarted && !clientDisconnected &&
 				ctx.Err() == nil && GetOpsCyberPolicy(c) == nil && !gjson.GetBytes(message, "response.output.0").Exists() &&
 				(turnCapacity || isOpenAIUpstreamCapacityShedEvent(message)) {
 				headers := lease.HandshakeHeaders()
