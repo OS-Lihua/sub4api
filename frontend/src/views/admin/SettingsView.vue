@@ -4645,39 +4645,98 @@
                       </span>
                     </div>
                   </div>
-                  <!-- 降智自动熔断与探针自动重启（支持独立启停） -->
+                  <div class="mt-4 flex items-center justify-between gap-4 rounded-lg bg-gray-50/70 px-3.5 py-3 dark:bg-dark-800/60">
+                    <div class="min-w-0">
+                      <label
+                        class="block text-sm font-medium text-gray-800 dark:text-gray-200"
+                        for="codex-circuit-breaker-enabled"
+                      >
+                        {{ t("admin.settings.gatewayForwarding.codexCircuitBreakerEnabled") }}
+                      </label>
+                      <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                        {{ t("admin.settings.gatewayForwarding.codexCircuitBreakerEnabledDesc") }}
+                      </p>
+                    </div>
+                    <Toggle
+                      id="codex-circuit-breaker-enabled"
+                      v-model="form.codex_auto_degradation_check.circuit_breaker_enabled"
+                      :disabled="saving"
+                    />
+                  </div>
+
+                  <!-- 实时被动降智检测（HTTP 响应头 + top_p 双信号，与上方主动熔断互不嵌套） -->
                   <div class="mt-5 border-t border-gray-100 pt-4 dark:border-dark-700">
-                    <div class="grid gap-4 sm:grid-cols-2">
-                      <div class="flex items-center justify-between gap-4">
+                    <div class="flex items-center justify-between gap-4">
+                      <div class="min-w-0">
+                        <h4 class="text-sm font-semibold text-gray-900 dark:text-white">
+                          {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationEnabled") }}
+                        </h4>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                          {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationEnabledDesc") }}
+                        </p>
+                      </div>
+                      <Toggle
+                        id="codex-passive-degradation-enabled"
+                        v-model="form.codex_auto_degradation_check.passive_enabled"
+                        :disabled="saving"
+                      />
+                    </div>
+                    <div class="mt-4 grid gap-4 sm:grid-cols-2">
+                      <div>
+                        <label
+                          class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
+                          for="codex-passive-degradation-threshold"
+                        >
+                          {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationThreshold") }}
+                        </label>
+                        <input
+                          id="codex-passive-degradation-threshold"
+                          v-model.number="form.codex_auto_degradation_check.passive_threshold"
+                          type="number"
+                          min="1"
+                          max="20"
+                          step="1"
+                          class="input w-32"
+                          :disabled="saving || !form.codex_auto_degradation_check.passive_enabled"
+                        />
+                      </div>
+                      <div class="flex items-center justify-between gap-4 rounded-lg bg-gray-50/70 px-3.5 py-3 dark:bg-dark-800/60">
                         <div class="min-w-0">
-                          <h4 class="text-sm font-semibold text-gray-900 dark:text-white">
-                            {{ t("admin.settings.gatewayForwarding.codexCircuitBreakerEnabled") }}
-                          </h4>
+                          <label
+                            class="block text-sm font-medium text-gray-800 dark:text-gray-200"
+                            for="codex-passive-degradation-block-enabled"
+                          >
+                            {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationBlockEnabled") }}
+                          </label>
                           <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                            {{ t("admin.settings.gatewayForwarding.codexCircuitBreakerEnabledDesc") }}
+                            {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationBlockEnabledDesc") }}
                           </p>
                         </div>
                         <Toggle
-                          id="codex-circuit-breaker-enabled"
-                          v-model="form.codex_auto_degradation_check.circuit_breaker_enabled"
-                          :disabled="saving"
+                          id="codex-passive-degradation-block-enabled"
+                          v-model="form.codex_auto_degradation_check.passive_block_enabled"
+                          :disabled="saving || !form.codex_auto_degradation_check.passive_enabled"
                         />
                       </div>
-                      <div class="flex items-center justify-between gap-4">
-                        <div class="min-w-0">
-                          <h4 class="text-sm font-semibold text-gray-900 dark:text-white">
-                            {{ t("admin.settings.gatewayForwarding.codexAutoRecoverEnabled") }}
-                          </h4>
-                          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                            {{ t("admin.settings.gatewayForwarding.codexAutoRecoverEnabledDesc") }}
-                          </p>
-                        </div>
-                        <Toggle
-                          id="codex-auto-recover-enabled"
-                          v-model="form.codex_auto_degradation_check.auto_recover_enabled"
-                          :disabled="saving"
-                        />
+                    </div>
+                  </div>
+
+                  <!-- 熔断后自动探测恢复（统一接管主动/被动触发的降智熔断） -->
+                  <div class="mt-5 border-t border-gray-100 pt-4 dark:border-dark-700">
+                    <div class="flex items-center justify-between gap-4">
+                      <div class="min-w-0">
+                        <h4 class="text-sm font-semibold text-gray-900 dark:text-white">
+                          {{ t("admin.settings.gatewayForwarding.codexAutoRecoverEnabled") }}
+                        </h4>
+                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                          {{ t("admin.settings.gatewayForwarding.codexAutoRecoverEnabledDesc") }}
+                        </p>
                       </div>
+                      <Toggle
+                        id="codex-auto-recover-enabled"
+                        v-model="form.codex_auto_degradation_check.auto_recover_enabled"
+                        :disabled="saving"
+                      />
                     </div>
                     <div
                       v-if="
@@ -4702,61 +4761,6 @@
                         v-model="form.codex_auto_degradation_check.recovery_verify_question"
                         :disabled="saving || !form.codex_auto_degradation_check.auto_recover_enabled"
                       />
-                    </div>
-                  </div>
-                  <!-- 实时被动降智检测（HTTP 响应头 + top_p 双信号） -->
-                  <div class="mt-5 border-t border-gray-100 pt-4 dark:border-dark-700">
-                    <div class="flex items-center justify-between gap-4">
-                      <div class="min-w-0">
-                        <h4 class="text-sm font-semibold text-gray-900 dark:text-white">
-                          {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationEnabled") }}
-                        </h4>
-                        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                          {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationEnabledDesc") }}
-                        </p>
-                      </div>
-                      <Toggle
-                        id="codex-passive-degradation-enabled"
-                        v-model="form.codex_auto_degradation_check.passive_enabled"
-                      />
-                    </div>
-                    <div class="mt-4 grid gap-4 sm:grid-cols-2">
-                      <div>
-                        <label
-                          class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
-                          for="codex-passive-degradation-threshold"
-                        >
-                          {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationThreshold") }}
-                        </label>
-                        <input
-                          id="codex-passive-degradation-threshold"
-                          v-model.number="form.codex_auto_degradation_check.passive_threshold"
-                          type="number"
-                          min="1"
-                          max="20"
-                          step="1"
-                          class="input w-32"
-                          :disabled="saving || !form.codex_auto_degradation_check.passive_enabled"
-                        />
-                      </div>
-                      <div class="flex items-center justify-between gap-4">
-                        <div class="min-w-0">
-                          <label
-                            class="block text-sm font-medium text-gray-700 dark:text-gray-300"
-                            for="codex-passive-degradation-block-enabled"
-                          >
-                            {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationBlockEnabled") }}
-                          </label>
-                          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                            {{ t("admin.settings.gatewayForwarding.codexPassiveDegradationBlockEnabledDesc") }}
-                          </p>
-                        </div>
-                        <Toggle
-                          id="codex-passive-degradation-block-enabled"
-                          v-model="form.codex_auto_degradation_check.passive_block_enabled"
-                          :disabled="saving || !form.codex_auto_degradation_check.passive_enabled || !form.codex_auto_degradation_check.circuit_breaker_enabled"
-                        />
-                      </div>
                     </div>
                   </div>
                 </div>

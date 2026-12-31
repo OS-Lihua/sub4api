@@ -446,6 +446,14 @@ func TestCodexPassiveDegradationTrackerCircuitLatchAndExternalReset(t *testing.T
 	trAfterManualClear := tracker.record(account, degObs, settings)
 	require.Equal(t, 1, trAfterManualClear.state.ConsecutiveDegraded, "external unblock must reset stale streak before counting new hit")
 	require.False(t, trAfterManualClear.shouldBlock)
+
+	// Non-nested independence: disabling active CircuitBreakerEnabled must NOT disable passive_block_enabled
+	settingsPassiveOnly := settings
+	settingsPassiveOnly.CircuitBreakerEnabled = false
+	settingsPassiveOnly.PassiveBlockEnabled = true
+	trPassiveIndependent := tracker.record(account, degObs, settingsPassiveOnly)
+	require.True(t, trPassiveIndependent.shouldBlock, "passive_block_enabled must work independently when active circuit_breaker_enabled is off")
+	require.True(t, trPassiveIndependent.circuitOpen)
 }
 
 func TestCodexPassiveDegradationTrackerNaturalExpiryAndCrossPodUnblockReset(t *testing.T) {
