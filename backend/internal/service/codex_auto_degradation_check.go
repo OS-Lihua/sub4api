@@ -892,7 +892,8 @@ func (s *CodexAutoDegradationCheckService) runAccountCheck(ctx context.Context, 
 	}
 
 	hasOwnBlock := hasActiveCodexDegradationBlock(account, now)
-	circuitLatchActive := settings.CircuitBreakerEnabled && settings.AutoRecoverEnabled
+	shouldBlockOnDegraded := settings.CircuitBreakerEnabled || (hasOwnBlock && settings.AutoRecoverEnabled)
+	circuitLatchActive := settings.AutoRecoverEnabled && (settings.CircuitBreakerEnabled || hasOwnBlock)
 
 	// 二次限流/过载守卫：仅对未限流账号发探测；若账号正处于降智锁存熔断且碰上 429/529，
 	// 推迟复检至限流结束并顺延熔断保护租约，防止限流刚结束时熔断租约已过期导致裸放行。
@@ -987,18 +988,19 @@ func (s *CodexAutoDegradationCheckService) runAccountCheck(ctx context.Context, 
 	switch status {
 	case codexAutoDegradationStatusDegraded:
 		recheckAt := now.Add(blockDuration)
-		if settings.CircuitBreakerEnabled {
+		if shouldBlockOnDegraded {
 			holdUntil := recheckAt
-			if circuitLatchActive {
+			latch := settings.AutoRecoverEnabled
+			if latch {
 				holdUntil = recheckAt.Add(codexDegradationCircuitLeaseGrace(blockDuration))
 			}
 			// SetTempUnschedulable 是单调只延长：已有更晚的封锁（例如 503 规则的长封锁）不会被缩短。
-			blockReason := buildCodexAutoDegradationCheckReason(status, models, holdUntil, recheckAt, circuitLatchActive, results)
+			blockReason := buildCodexAutoDegradationCheckReason(status, models, holdUntil, recheckAt, latch, results)
 			if err := s.accountRepo.SetTempUnschedulable(ctx, accountID, holdUntil, blockReason); err != nil {
 				return fmt.Errorf("set temp unschedulable: %w", err)
 			}
 			state.BlockedUntil = &holdUntil
-			state.CircuitOpen = circuitLatchActive
+			state.CircuitOpen = latch
 			state.NextCheckAt = recheckAt
 		} else {
 			state.CircuitOpen = false

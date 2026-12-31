@@ -549,8 +549,8 @@ func (t *codexPassiveDegradationTracker) record(
 	entry.state.SafetyBufferingFasterModel = obs.SafetyBufferingFasterModel
 	entry.state.ObservedTopP = obs.ObservedTopP
 
-	canBlock := settings.CircuitBreakerEnabled && settings.PassiveBlockEnabled
-	circuitLatchActive := settings.CircuitBreakerEnabled && settings.AutoRecoverEnabled
+	canBlock := settings.PassiveBlockEnabled
+	circuitLatchActive := settings.PassiveBlockEnabled && settings.AutoRecoverEnabled
 
 	if obs.Degraded {
 		entry.state.Status = codexAutoDegradationStatusDegraded
