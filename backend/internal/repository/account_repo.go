@@ -2639,6 +2639,36 @@ func (r *accountRepository) ClearTempUnschedulable(ctx context.Context, id int64
 		UPDATE accounts
 		SET temp_unschedulable_until = NULL,
 			temp_unschedulable_reason = NULL,
+			extra = CASE
+				WHEN extra IS NOT NULL AND jsonb_typeof(extra->'codex_passive_degradation') = 'object' THEN
+					jsonb_set(
+						CASE
+							WHEN jsonb_typeof(extra->'codex_degradation_check') = 'object'
+								AND ((extra->'codex_degradation_check') ? 'blocked_until' OR (extra->'codex_degradation_check'->>'circuit_open') = 'true')
+							THEN jsonb_set(
+								extra,
+								'{codex_degradation_check}',
+								((extra->'codex_degradation_check') - 'blocked_until') || '{"circuit_open": false}'::jsonb
+							)
+							ELSE extra
+						END,
+						'{codex_passive_degradation}',
+						((extra->'codex_passive_degradation') - 'blocked_until')
+							|| jsonb_build_object(
+								'status', 'normal',
+								'consecutive_degraded', 0,
+								'observed_at', to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+							)
+					)
+				WHEN extra IS NOT NULL AND jsonb_typeof(extra->'codex_degradation_check') = 'object'
+					AND ((extra->'codex_degradation_check') ? 'blocked_until' OR (extra->'codex_degradation_check'->>'circuit_open') = 'true')
+				THEN jsonb_set(
+					extra,
+					'{codex_degradation_check}',
+					((extra->'codex_degradation_check') - 'blocked_until') || '{"circuit_open": false}'::jsonb
+				)
+				ELSE extra
+			END,
 			updated_at = NOW()
 		WHERE id = $1
 			AND deleted_at IS NULL
